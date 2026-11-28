@@ -21,6 +21,9 @@ static uint64_t  g_stride = 0x18;
 static uintptr_t g_blocks[8192];
 static uint32_t  g_numEl = 0, g_numCh = 0, g_maxEl = 0;
 static int       g_poolOK = 0, g_objsOK = 0, g_objN = 0, g_clsN = 0;
+static uintptr_t g_hdrOff = 0;           // FNameEntry 里 header 之前的字节数 (0 或 4: ComparisonId)
+static uintptr_t g_imgLo = 0, g_imgHi = 0;
+static bool      g_verboseSegs = true;
 static NSString* g_path = nil;
 static NSMutableString* g_out = nil;
 static FILE* g_fp = NULL;
@@ -66,8 +69,9 @@ static void addImageSegs(const struct mach_header_64* mh, intptr_t slide, const 
             if (!skip && (isData || writable) && sg->vmsize) {
                 uintptr_t s = (uintptr_t)(sg->vmaddr + slide);
                 g_segs.push_back({s, s + (uintptr_t)sg->vmsize});
-                L(@"  seg %s %p +0x%llx  [%s]", nm, (void*)s,
-                  (unsigned long long)sg->vmsize, path);
+                if (g_verboseSegs)
+                    L(@"  seg %s %p +0x%llx  [%s]", nm, (void*)s,
+                      (unsigned long long)sg->vmsize, path);
             }
         }
         p += lc->cmdsize;
@@ -79,14 +83,33 @@ static void collectSegs(void) {
     NSString* bp = NSBundle.mainBundle.bundlePath;
     const char* bundle = bp ? bp.UTF8String : NULL;
     uint32_t n = _dyld_image_count();
-    L(@"images=%u bundle=%s", n, bundle ? bundle : "(nil)");
+    if (g_verboseSegs) L(@"images=%u bundle=%s", n, bundle ? bundle : "(nil)");
 
     for (int pass = 0; pass < 2 && g_segs.empty(); pass++) {
         for (uint32_t i = 0; i < n; i++) {
             const char* path = _dyld_get_image_name(i);
             const struct mach_header* h = _dyld_get_image_header(i);
             if (!path || !h || h->magic != MH_MAGIC_64) continue;
-            if (i == 0 && !g_base) g_base = (uintptr_t)h;
+            if (i == 0 && !g_base) {
+                g_base = (uintptr_t)h;
+                const struct mach_header_64* m0 = (const struct mach_header_64*)h;
+                intptr_t sl = _dyld_get_image_vmaddr_slide(0);
+                const uint8_t* q = (const uint8_t*)(m0 + 1);
+                g_imgLo = (uintptr_t)-1; g_imgHi = 0;
+                for (uint32_t k = 0; k < m0->ncmds; k++) {
+                    const struct load_command* lc = (const struct load_command*)q;
+                    if (lc->cmd == LC_SEGMENT_64) {
+                        const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                        if (strncmp(sg->segname, "__PAGEZERO", 10) != 0 && sg->vmsize) {
+                            uintptr_t lo = (uintptr_t)(sg->vmaddr + sl);
+                            uintptr_t hi = lo + (uintptr_t)sg->vmsize;
+                            if (lo < g_imgLo) g_imgLo = lo;
+                            if (hi > g_imgHi) g_imgHi = hi;
+                        }
+                    }
+                    q += lc->cmdsize;
+                }
+            }
             if (strstr(path, "dumper")) continue;               // 跳过自己
             bool inApp = bundle && strstr(path, bundle) != NULL;
             bool sys = !strncmp(path, "/usr/lib", 8) || !strncmp(path, "/System", 7) ||
@@ -95,11 +118,12 @@ static void collectSegs(void) {
             // pass 1: 兜底, 扫所有非系统镜像
             if (pass == 0 && !inApp) continue;
             if (pass == 1 && sys) continue;
-            L(@"image[%u] %p %s", i, (void*)h, path);
+            if (g_verboseSegs) L(@"image[%u] %p %s", i, (void*)h, path);
             addImageSegs((const struct mach_header_64*)h,
                          _dyld_get_image_vmaddr_slide(i), path);
         }
     }
+    g_verboseSegs = false;
 }
 
 // ---------------------------------------------------------------- FName
@@ -118,7 +142,7 @@ static void cacheBlocks(uintptr_t blocksAddr) {
 static std::string fname(uint32_t id) {
     uint32_t blk = id >> 16, off = id & 0xFFFF;
     if (blk >= 8192 || !g_blocks[blk]) return std::string();
-    uintptr_t e = g_blocks[blk] + (uintptr_t)off * 2;
+    uintptr_t e = g_blocks[blk] + (uintptr_t)off * 2 + g_hdrOff;
     uint16_t raw = 0;
     if (!rd(e, raw)) return std::string();
     FNameHdr h; memcpy(&h, &raw, 2);
@@ -137,13 +161,13 @@ static std::string fname(uint32_t id) {
 
 // FNameEntryAllocator = { FRWLock Lock(大小随平台变化); u32 CurrentBlock; u32 CurrentByteCursor; u8* Blocks[8192]; }
 // 不假设 Lock 的大小: 直接找 Blocks[0] (指向 "None" 条目), 再看它前面 8 字节的 CurrentBlock/Cursor.
-static bool isNoneEntry(uintptr_t b0) {
+static bool isNoneEntry(uintptr_t b0, uintptr_t ho) {
     uint16_t raw = 0;
-    if (!ptrOk(b0) || !rd(b0, raw)) return false;
+    if (!b0 || !rd(b0 + ho, raw)) return false;
     FNameHdr h; memcpy(&h, &raw, 2);
     if (h.bIsWide || h.Len != 4) return false;
     char nm[4] = {0};
-    return sr(b0 + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
+    return sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
 }
 
 // 校验: p 是 Blocks[] 数组地址 (前面 8 字节是 CurrentBlock / CurrentByteCursor)
@@ -212,43 +236,88 @@ static void scanMem(const std::vector<Region>& rs, const void* pat, size_t n,
     }
 }
 
-// 兜底: 全进程可写内存里找 "None"+"ByteProperty" 的第一个 block, 再找谁指向它
+static void logHex(uintptr_t a, size_t before, size_t after) {
+    size_t n = before + after;
+    std::vector<uint8_t> b(n);
+    if (!sr(a - before, b.data(), n)) { L(@"    (unreadable %p)", (void*)a); return; }
+    for (size_t r = 0; r < n; r += 16) {
+        NSMutableString* hx = [NSMutableString string];
+        NSMutableString* as = [NSMutableString string];
+        for (size_t i = r; i < r + 16 && i < n; i++) {
+            [hx appendFormat:@"%02x ", b[i]];
+            [as appendFormat:@"%c", (b[i] >= 32 && b[i] < 127) ? b[i] : '.'];
+        }
+        L(@"    %p %-48s|%@|", (void*)(a - before + r), hx.UTF8String, as);
+    }
+}
+
+// 兜底: 在内存里找 "None"+"ByteProperty" 的第一个 block (兼容 entry 前面带 4 字节 ComparisonId 的布局),
+// 再找谁指向它
 static bool findPoolHeap(void) {
+    static bool imgScanned = false;
+    if (!imgScanned && g_imgHi > g_imgLo) {
+        imgScanned = true;
+        std::vector<Region> img = { {g_imgLo, g_imgHi} };
+        std::vector<uintptr_t> h2;
+        scanMem(img, "ByteProperty", 12, 1, h2, 8);
+        L(@"main image [%p-%p] contains 'ByteProperty' x%zu", (void*)g_imgLo, (void*)g_imgHi, h2.size());
+        for (uintptr_t h : h2) L(@"    base+0x%llx", (unsigned long long)(h - g_base));
+    }
+
     std::vector<Region> rs = rwRegions();
     L(@"heap scan: %zu RW regions", rs.size());
     std::vector<uintptr_t> hits;
     scanMem(rs, "ByteProperty", 12, 1, hits, 64);
-    std::vector<uintptr_t> blocks0;
+    L(@"heap scan: 'ByteProperty' hits=%zu", hits.size());
+    int shown = 0;
     for (uintptr_t h : hits) {
-        uintptr_t b0 = h - 8;
-        if (!isNoneEntry(b0)) continue;
-        uint16_t raw = 0; FNameHdr hd;
-        if (!rd(b0 + 6, raw)) continue;
-        memcpy(&hd, &raw, 2);
-        if (hd.bIsWide || hd.Len != 12) continue;
-        blocks0.push_back(b0);
-        L(@"  block0 candidate %p (align16=%d)", (void*)b0, (int)((b0 & 15) == 0));
+        if (shown++ < 6) { L(@"  hit %p  context:", (void*)h); logHex(h, 0x30, 0x20); }
     }
-    L(@"heap scan: 'ByteProperty' hits=%zu, block0 candidates=%zu", hits.size(), blocks0.size());
-    for (uintptr_t b0 : blocks0) {
+
+    static const uintptr_t hos[] = {0, 4, 2, 8};
+    std::vector<std::pair<uintptr_t, uintptr_t>> blocks0;   // (block0, hdrOff)
+    for (uintptr_t h : hits) {
+        for (uintptr_t ho : hos) {
+            uintptr_t s1 = h - 2 - ho;               // 第二个 entry (ByteProperty) 起点
+            uintptr_t b0 = s1 - (ho + 6);            // 第一个 entry ("None") 起点
+            if (!isNoneEntry(b0, ho)) continue;
+            uint16_t raw = 0; FNameHdr hd;
+            if (!rd(s1 + ho, raw)) continue;
+            memcpy(&hd, &raw, 2);
+            if (hd.bIsWide || hd.Len != 12) continue;
+            blocks0.push_back({b0, ho});
+            L(@"  block0 candidate %p hdrOff=%llu align16=%d", (void*)b0,
+              (unsigned long long)ho, (int)((b0 & 15) == 0));
+        }
+    }
+    L(@"heap scan: block0 candidates=%zu", blocks0.size());
+    for (auto& bc : blocks0) {
+        uintptr_t b0 = bc.first;
+        g_hdrOff = bc.second;
         std::vector<uintptr_t> refs;
         scanMem(rs, &b0, 8, 8, refs, 32);
+        L(@"  refs to %p: %zu", (void*)b0, refs.size());
         for (uintptr_t p : refs)
             if (acceptBlocks(p, true)) return true;
+        g_hdrOff = 0;
     }
     return false;
 }
 
 static bool findPool(bool heap) {
     int cand = 0;
-    for (auto& sg : g_segs) {
-        for (uintptr_t p = sg.first + 8; p + 16 < sg.second; p += 8) {
-            uintptr_t b0 = 0;
-            if (!rd(p, b0) || !isNoneEntry(b0)) continue;
-            cand++;
-            if (acceptBlocks(p, false)) return true;
+    for (uintptr_t ho : {(uintptr_t)0, (uintptr_t)4}) {
+        g_hdrOff = ho;
+        for (auto& sg : g_segs) {
+            for (uintptr_t p = sg.first + 8; p + 16 < sg.second; p += 8) {
+                uintptr_t b0 = 0;
+                if (!rd(p, b0) || !isNoneEntry(b0, ho)) continue;
+                cand++;
+                if (acceptBlocks(p, false)) return true;
+            }
         }
     }
+    g_hdrOff = 0;
     L(@"findPool: data-seg 'None' pointer candidates=%d", cand);
     if (heap) return findPoolHeap();
     return false;
