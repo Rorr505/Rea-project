@@ -7,6 +7,7 @@
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #include <cstdint>
+#include <cstring>
 #include <cstdarg>
 #include <string>
 #include <vector>
@@ -50,23 +51,54 @@ static bool ptrOk(uintptr_t a) {
 }
 
 // ---------------------------------------------------------------- 段
-static void collectSegs(void) {
-    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
-    if (!mh) return;
-    g_base = (uintptr_t)mh;
-    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+static void addImageSegs(const struct mach_header_64* mh, intptr_t slide, const char* path) {
     const uint8_t* p = (const uint8_t*)(mh + 1);
     for (uint32_t i = 0; i < mh->ncmds; i++) {
         const struct load_command* lc = (const struct load_command*)p;
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64* sg = (const struct segment_command_64*)lc;
-            std::string nm(sg->segname);
-            if (nm.rfind("__DATA", 0) == 0) {
+            char nm[17] = {0};
+            memcpy(nm, sg->segname, 16);
+            bool skip = !strcmp(nm, "__TEXT") || !strcmp(nm, "__PAGEZERO") ||
+                        !strcmp(nm, "__LINKEDIT");
+            bool isData = !strncmp(nm, "__DATA", 6);
+            bool writable = (sg->initprot & VM_PROT_WRITE) != 0;
+            if (!skip && (isData || writable) && sg->vmsize) {
                 uintptr_t s = (uintptr_t)(sg->vmaddr + slide);
                 g_segs.push_back({s, s + (uintptr_t)sg->vmsize});
+                L(@"  seg %s %p +0x%llx  [%s]", nm, (void*)s,
+                  (unsigned long long)sg->vmsize, path);
             }
         }
         p += lc->cmdsize;
+    }
+}
+
+static void collectSegs(void) {
+    g_segs.clear();
+    NSString* bp = NSBundle.mainBundle.bundlePath;
+    const char* bundle = bp ? bp.UTF8String : NULL;
+    uint32_t n = _dyld_image_count();
+    L(@"images=%u bundle=%s", n, bundle ? bundle : "(nil)");
+
+    for (int pass = 0; pass < 2 && g_segs.empty(); pass++) {
+        for (uint32_t i = 0; i < n; i++) {
+            const char* path = _dyld_get_image_name(i);
+            const struct mach_header* h = _dyld_get_image_header(i);
+            if (!path || !h || h->magic != MH_MAGIC_64) continue;
+            if (i == 0 && !g_base) g_base = (uintptr_t)h;
+            if (strstr(path, "dumper")) continue;               // 跳过自己
+            bool inApp = bundle && strstr(path, bundle) != NULL;
+            bool sys = !strncmp(path, "/usr/lib", 8) || !strncmp(path, "/System", 7) ||
+                       !strncmp(path, "/Library", 8) || !strncmp(path, "/private/preboot", 16);
+            // pass 0: 只扫 app 包内的镜像 (主程序 + Frameworks)
+            // pass 1: 兜底, 扫所有非系统镜像
+            if (pass == 0 && !inApp) continue;
+            if (pass == 1 && sys) continue;
+            L(@"image[%u] %p %s", i, (void*)h, path);
+            addImageSegs((const struct mach_header_64*)h,
+                         _dyld_get_image_vmaddr_slide(i), path);
+        }
     }
 }
 
@@ -315,6 +347,7 @@ static void showPanel(NSString* text) {
 // ---------------------------------------------------------------- entry
 static void runDump(void) {
     @autoreleasepool {
+        collectSegs();
         @try { doDump(); } @catch (NSException* e) { L(@"EXCEPTION: %@", e); }
         if (g_fp) { fclose(g_fp); g_fp = NULL; }
 
@@ -348,7 +381,6 @@ static void entry(void) {
         UIApplication* app = UIApplication.sharedApplication;
         if (app) app.applicationIconBadgeNumber = 42;   // 加载信号
 
-        collectSegs();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ runDump(); });
     }
