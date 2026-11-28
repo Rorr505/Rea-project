@@ -4,6 +4,7 @@
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <sys/mman.h>
 #include <vector>
 #include <string>
 #include <algorithm>
@@ -63,26 +64,37 @@ static u64 imageEnd() {
         if (lc->cmd == LC_SEGMENT_64) { auto *s = (const segment_command_64 *)lc; if (strcmp(s->segname, "__PAGEZERO")) e = std::max<u64>(e, s->vmaddr + s->vmsize + slide); }
     return e;
 }
-// Scan every (almost fully) resident readable region of the process. cb(addr, buf, bufLen, startCount).
+static size_t gRegs = 0, gBytes = 0;
+// Scan every resident page of every readable region (mincore => untouched/reserved pages are never faulted in).
 static void scanAll(const std::function<void(u64, const uint8_t *, size_t, size_t)> &cb) {
     const size_t CH = 1 << 20, PAD = 32;
     std::vector<uint8_t> buf(CH + PAD);
-    u64 bLo = (u64)buf.data(), bHi = bLo + buf.size();
-    vm_address_t addr = 0;
+    u64 bLo = (u64)buf.data();
+    const u64 PG = (u64)vm_page_size;
+    vm_address_t addr = 0; gRegs = 0; gBytes = 0;
     while (true) {
-        vm_size_t size = 0; vm_region_extended_info_data_t info; mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t obj;
-        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
         u64 start = addr, sz = size; addr += size;
-        bool skip = !(info.protection & VM_PROT_READ) || sz < 0x4000 || sz > (8ULL << 30) || (start <= bLo && bLo < start + sz) || (bLo <= start && start < bHi);
+        bool skip = !(info.protection & VM_PROT_READ) || sz < PG || sz > (64ULL << 30) || (start <= bLo && bLo < start + sz);
         if (!skip) {
-            u64 res = ((u64)info.pages_resident + info.pages_swapped_out) * (u64)vm_page_size;
-            if (res * 10 < sz * 9) skip = true;
-        }
-        if (!skip)
-            for (u64 off = 0; off < sz; off += CH) {
-                size_t want = (size_t)std::min<u64>(CH + PAD, sz - off);
-                if (rd(start + off, buf.data(), want)) cb(start + off, buf.data(), want, (size_t)std::min<u64>(CH, sz - off));
+            size_t np = (size_t)(sz / PG);
+            std::vector<char> vec(np);
+            if (mincore((void *)start, (size_t)sz, vec.data()) == 0) {
+                gRegs++;
+                size_t i = 0;
+                while (i < np) {
+                    if (!(vec[i] & MINCORE_INCORE)) { i++; continue; }
+                    size_t j = i; while (j < np && (vec[j] & MINCORE_INCORE)) j++;
+                    u64 rs = start + (u64)i * PG, re = start + (u64)j * PG;
+                    for (u64 off = rs; off < re; off += CH) {
+                        size_t want = (size_t)std::min<u64>(CH + PAD, re - off);
+                        if (rd(off, buf.data(), want)) { gBytes += want; cb(off, buf.data(), want, (size_t)std::min<u64>(CH, re - off)); }
+                    }
+                    i = j;
+                }
             }
+        }
         if (!addr) break;
     }
 }
@@ -303,16 +315,22 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
         nCands = cands.size();
         if (!blocksA) {   // fallback: name pool may live on the heap -> find block 0 by content ("None","ByteProperty"), then the pointer to it
             LOG(@"Static scan failed. Heap scan for name pool (can take a while)...");
-            std::unordered_set<u64> b0;
+            std::unordered_set<u64> b0; std::vector<u64> raw;
             scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
                 const uint8_t *q = p; size_t left = n;
-                while (left >= 24 && (q = (const uint8_t *)memmem(q, left, "None", 4))) {
+                while (left >= 32 && (q = (const uint8_t *)memmem(q, left, "ByteProperty", 12))) {
                     size_t i = q - p;
-                    if (i >= 2 && i < cap && !((a + i - 2) & 0xF) && i + 18 <= n && !memcmp(q + 6, "ByteProperty", 12)) b0.insert(a + i - 2);
+                    if (i < cap && i + 26 <= n && !memcmp(q + 14, "IntProperty", 11)) {
+                        if (raw.size() < 16) raw.push_back(a + i);
+                        if (i >= 8 && !memcmp(q - 6, "None", 4)) b0.insert(a + i - 8);
+                    }
                     q++; left = n - (size_t)(q - p);
                 }
             });
-            heapB0 = b0.size(); LOG(@"Name block-0 candidates: %zu", heapB0);
+            heapB0 = b0.size(); LOG(@"Scanned %zu regions, %zu MB. Name block-0 candidates: %zu (raw sequence hits: %zu)", gRegs, gBytes >> 20, heapB0, raw.size());
+            [extra appendFormat:@"Heap scan: %zu regions, %zu MB read; 'ByteProperty,IntProperty' sequence hits: %zu\n", gRegs, gBytes >> 20, raw.size()];
+            for (u64 r : raw) [extra appendFormat:@"  sequence at runtime 0x%llX%@\n", r, (r >= gBase && r < imageEnd()) ? @" (inside the executable image)" : @" (heap)"];
+            for (u64 b : b0) [extra appendFormat:@"  block-0 candidate: 0x%llX\n", b];
             if (!b0.empty()) {
                 std::vector<u64> bv(b0.begin(), b0.end());
                 scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
