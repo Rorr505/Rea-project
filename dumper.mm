@@ -654,6 +654,10 @@ static void doDump(void) {
     if (!g_poolOK) return;
 
     g_objsOK = findArray();
+    if (!g_objsOK) {
+        g_objsOK = findObjectsLoose(rwRegions());
+        if (g_objsOK) L(@"GUObjectArray: vtable-verified fallback hit");
+    }
     L(@"GUObjectArray = %p  ObjObjects=%p  Num=%u Max=%u Chunks=%u stride=0x%llx  %@",
       (void*)g_uarr, (void*)g_objs, g_numEl, g_maxEl, g_numCh, g_stride,
       g_objsOK ? @"OK" : @"NOT FOUND");
@@ -740,6 +744,137 @@ static void showPanel(NSString* text) {
 }
 @end
 
+
+// =============================== 结构特征定位（不依赖 "None" 字符串） ===============================
+static inline bool inImage(uintptr_t a) { return a >= g_imgLo && a < g_imgHi; }
+
+// 一个 64KB 块的前 N 个 entry 是否都像合法 FNameEntry（Len 1..96 且纯可打印 ASCII）
+static bool looksLikeNameBlock(uintptr_t blk, int cnt) {
+    uintptr_t p = blk;
+    for (int i = 0; i < cnt; i++) {
+        uint16_t raw = 0;
+        if (!rd(p, raw)) return false;
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (wide || len < 1 || len > 96) return false;
+        char buf[100];
+        if (!sr(p + 2, buf, len)) return false;
+        for (int j = 0; j < len; j++) {
+            unsigned char c = (unsigned char)buf[j];
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        uintptr_t step = 2 + (uintptr_t)len;
+        if (step & 1) step++;
+        p += step;
+    }
+    return true;
+}
+
+// 全内存找 Blocks[]：候选指针指向的块必须像 FName 表
+static bool findPoolLoose(const std::vector<Region>& rs, int minBlk, const char* tag) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 64);
+    int hits = 0;
+    for (auto& r : rs) {
+        if ((size_t)(r.e - r.s) < 0x10000) continue;
+        for (uintptr_t a = r.s; a + 8 < r.e; a += CH) {
+            size_t want = (size_t)std::min<uintptr_t>(CH + 8, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)want,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 16)
+                continue;
+            size_t n = (size_t)got;
+            for (size_t i = 0; i + 8 <= n; i += 8) {
+                uintptr_t b0 = 0;
+                memcpy(&b0, &buf[i], 8);
+                if (b0 < 0x100000000ULL || (b0 >> 48) || (b0 & 0xF)) continue;
+                if (!looksLikeNameBlock(b0, minBlk)) continue;
+                hits++;
+                uintptr_t arr = a + i;
+                uint32_t cb = 0, cc = 0;
+                rd(arr - 8, cb); rd(arr - 4, cc);
+                L(@"[%s] name-block candidate arr=%p block0=%p cb=%u cc=0x%x", tag, (void*)arr, (void*)b0, cb, cc);
+                if (hits <= 6) logHex(b0, 0, 0x30);
+                if (acceptBlocks(arr, false)) return true;
+                if (hits > 40) return false;
+            }
+        }
+    }
+    L(@"[%s] name-block candidates=%d", tag, hits);
+    return false;
+}
+
+// 全内存找 GUObjectArray：靠 vtable 必须在 image 内来验证，不需要 GNames
+static bool findObjectsLoose(const std::vector<Region>& rs) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 64);
+    for (auto& r : rs) {
+        if ((size_t)(r.e - r.s) < 0x10000) continue;
+        for (uintptr_t a = r.s; a + 0x40 < r.e; a += CH) {
+            size_t want = (size_t)std::min<uintptr_t>(CH + 0x40, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (mach_vm_address_t)a, (vm_size_t)want,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 0x40)
+                continue;
+            size_t n = (size_t)got;
+            for (size_t i = 0; i + 0x38 <= n; i += 8) {
+                uintptr_t objs = 0;
+                uint32_t mx = 0, nm = 0;
+                memcpy(&objs, &buf[i + 0x10], 8);
+                memcpy(&mx, &buf[i + 0x20], 4);
+                memcpy(&nm, &buf[i + 0x24], 4);
+                if (objs < 0x100000000ULL || (objs >> 48) || (objs & 7)) continue;
+                if (nm < 5000 || nm > 4000000 || mx < nm) continue;
+                uintptr_t c0 = 0;
+                if (!rd(objs, c0) || !c0) continue;
+                for (uint64_t st : {(uint64_t)0x18, (uint64_t)0x10}) {
+                    int good = 0;
+                    for (int k = 0; k < 16; k++) {
+                        uintptr_t o = 0, vt = 0, cl = 0, cvt = 0;
+                        if (!rd(c0 + (uintptr_t)k * st, o) || !o) continue;
+                        if (!rd(o, vt) || !inImage(vt)) continue;          // vtable 必须在 image 内
+                        if (!rd(o + 0x10, cl) || !cl) continue;
+                        if (!rd(cl, cvt) || !inImage(cvt)) continue;       // class 的 vtable 也必须在
+                        good++;
+                    }
+                    if (good < 12) continue;
+                    uintptr_t p2 = a + i;
+                    L(@"OBJARRAY(vtable-verified) @%p ObjObjects=%p Num=%u Max=%u stride=0x%llx good=%d/16",
+                      (void*)p2, (void*)objs, nm, mx, (unsigned long long)st, good);
+                    g_uarr = p2; g_objs = objs; g_numEl = nm;
+                    rd(p2 + 0x28, g_numCh); rd(p2 + 0x2C, g_numCh);
+                    g_maxEl = mx; g_stride = st; g_objsOK = 1;
+                    return true;
+                }
+            }
+        }
+    }
+    L(@"OBJARRAY(vtable-verified): not found");
+    return false;
+}
+
+// 诊断：__DATA 里 "None" 到底长什么样
+static void scanForNone(void) {
+    for (auto& sg : g_segs) {
+        size_t sz = (size_t)(sg.second - sg.first);
+        if (sz < 0x10000 || sz > (32u << 20)) continue;
+        std::vector<uint8_t> b(sz, 0);
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)sg.first, (vm_size_t)sz,
+                              (vm_address_t)b.data(), &got) != KERN_SUCCESS) continue;
+        int shown = 0;
+        for (size_t i = 0; i + 8 < (size_t)got && shown < 8; i++) {
+            if (b[i]=='N'&&b[i+1]=='o'&&b[i+2]=='n'&&b[i+3]=='e'&&b[i+4]==0) {
+                uintptr_t addr = sg.first + i;
+                L(@"None @%p (seg+0x%zx)", (void*)addr, i);
+                logHex(addr, 0x18, 0x18);
+                shown++;
+            }
+        }
+        L(@"scanForNone: seg %p +0x%zx shown=%d", (void*)sg.first, sz, shown);
+    }
+}
+
 // ---------------------------------------------------------------- seg dump
 static void dumpDataSeg(void) {
     NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
@@ -780,6 +915,14 @@ static void runDump(void) {
         collectSegs();
         if (!g_pool && tries < 6) {
             bool ok = findPool(tries >= 1);          // 第一次只扫数据段, 之后才扫堆
+            if (!ok) {
+                // 结构特征兜底: 不依赖 "None" 字符串
+                std::vector<Region> dr;
+                for (auto& sg : g_segs) dr.push_back({sg.first, sg.second});
+                ok = findPoolLoose(dr, 4, "pool-data");
+                if (!ok) ok = findPoolLoose(rwRegions(), 4, "pool-heap");
+                if (!ok) scanForNone();
+            }
             if (!ok) {
                 tries++;
                 L(@"FNamePool not ready, retry %d/6 in 10s", tries);
