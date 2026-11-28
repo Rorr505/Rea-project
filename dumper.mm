@@ -285,43 +285,59 @@ static void probeNames(const std::vector<Region>& rs) {
 
 // 兜底: 在内存里找 "None"+第二个 entry 的第一个 block (兼容 entry 前面带 4 字节 ComparisonId 的布局),
 // 再找谁指向它
+// 结构特征扫描 (不依赖任何字符串, 名字被加密/混淆时也能定位 Blocks[]):
+//   [u32 CurrentBlock=cb][u32 CurrentByteCursor=cc][ptr Blocks[0..cb] 全非空][Blocks[cb+1]==0]
+static int sigScan(const std::vector<Region>& rs, const char* tag) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 16);
+    int found = 0;
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e && found < 10; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + 16, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 24)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - 8);
+            for (size_t i = 8; i < lim; i += 8) {
+                uintptr_t p = a + i;
+                if (p & 7) continue;
+                uint64_t b0; uint32_t cb, cc;
+                memcpy(&b0, &buf[i], 8);
+                memcpy(&cb, &buf[i - 8], 4);
+                memcpy(&cc, &buf[i - 4], 4);
+                if (b0 < 0x100000000ULL || (b0 >> 40) || (b0 & 3)) continue;
+                if (cb < 3 || cb > 4000 || cc == 0 || cc > 0x20000 || (cc & 1)) continue;
+                bool ok = true;
+                for (uint32_t k = 0; k <= cb && ok; k++) {
+                    uintptr_t bk = 0;
+                    if (!rd(p + (uintptr_t)k * 8, bk) || bk < 0x100000000ULL || (bk >> 40) || (bk & 3))
+                        ok = false;
+                }
+                uintptr_t nx = 1;
+                if (!ok || !rd(p + (uintptr_t)(cb + 1) * 8, nx) || nx != 0) continue;
+                found++;
+                L(@"sig[%s] Blocks=%p (base+0x%llx) CurrentBlock=%u Cursor=0x%x",
+                  tag, (void*)p, (unsigned long long)(p - g_base), cb, cc);
+                L(@"  block0 head:");
+                logHex(b0, 0, 0x40);
+                uintptr_t blast = 0;
+                if (rd(p + (uintptr_t)cb * 8, blast)) {
+                    L(@"  block[%u] head:", cb);
+                    logHex(blast, 0, 0x20);
+                }
+                if (found >= 10) break;
+            }
+        }
+    }
+    return found;
+}
+
 static bool findPoolHeap(void) {
     std::vector<Region> rs = rwRegions();
     L(@"heap scan: %zu RW regions", rs.size());
-    probeNames(rs);
-
-    std::string bp = needle(0);
-    std::vector<uintptr_t> hits;
-    scanMem(rs, bp.data(), bp.size(), 1, hits, 64);
-    L(@"heap scan: name hits=%zu", hits.size());
-
-    static const uintptr_t hos[] = {0, 4, 2, 8};
-    std::vector<std::pair<uintptr_t, uintptr_t>> blocks0;   // (block0, hdrOff)
-    for (uintptr_t h : hits) {
-        for (uintptr_t ho : hos) {
-            uintptr_t s1 = h - 2 - ho;               // 第二个 entry 起点
-            uintptr_t b0 = s1 - (ho + 6);            // 第一个 entry ("None") 起点
-            if (!isNoneEntry(b0, ho)) continue;
-            uint16_t raw = 0; FNameHdr hd;
-            if (!rd(s1 + ho, raw)) continue;
-            memcpy(&hd, &raw, 2);
-            if (hd.bIsWide || hd.Len != 12) continue;
-            blocks0.push_back({b0, ho});
-            L(@"  block0 candidate %p hdrOff=%llu align16=%d", (void*)b0,
-              (unsigned long long)ho, (int)((b0 & 15) == 0));
-        }
-    }
-    L(@"heap scan: block0 candidates=%zu", blocks0.size());
-    for (auto& bc : blocks0) {
-        uintptr_t b0 = bc.first;
-        g_hdrOff = bc.second;
-        std::vector<uintptr_t> refs;
-        scanMem(rs, &b0, 8, 8, refs, 32);
-        L(@"  refs to %p: %zu", (void*)b0, refs.size());
-        for (uintptr_t p : refs)
-            if (acceptBlocks(p, true)) return true;
-        g_hdrOff = 0;
-    }
+    int n = sigScan(rs, "heap");
+    L(@"sig[heap] candidates=%d", n);
     return false;
 }
 
@@ -340,6 +356,12 @@ static bool findPool(bool heap) {
     }
     g_hdrOff = 0;
     L(@"findPool: data-seg 'None' pointer candidates=%d", cand);
+    {
+        std::vector<Region> dr;
+        for (auto& sg : g_segs) dr.push_back({sg.first, sg.second});
+        int n = sigScan(dr, "data");
+        L(@"sig[data] candidates=%d", n);
+    }
     if (heap) return findPoolHeap();
     return false;
 }
@@ -534,11 +556,11 @@ static void runDump(void) {
     static int tries = 0;
     @autoreleasepool {
         collectSegs();
-        if (!g_pool && tries < 8) {
-            bool ok = findPool(tries >= 2);          // 前两次只扫数据段, 之后才扫堆
+        if (!g_pool && tries < 2) {
+            bool ok = findPool(tries >= 1);          // 第一次只扫数据段, 之后才扫堆
             if (!ok) {
                 tries++;
-                L(@"FNamePool not ready, retry %d/8 in 8s", tries);
+                L(@"FNamePool not ready, retry %d/2 in 8s", tries);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ runDump(); });
                 return;
