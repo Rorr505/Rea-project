@@ -309,12 +309,19 @@ static bool rescueObjects(Objects &O, u64 &objA, NSMutableString *extra) {
         for (size_t i = 0; i + 0x20 <= n && i < cap; i += 8) {
             if (*(const u64 *)(p + i + 0x10) != a + i) continue;
             u64 vt = *(const u64 *)(p + i);
-            if (vt >= gBase && vt < iend && selfs.size() < 32) selfs.push_back(a + i);
+            if (vt >= gBase && vt < iend && selfs.size() < 50000) selfs.push_back(a + i);
         }
     });
-    [extra appendFormat:@"\n=== RESCUE ===\nself-referencing objects: %zu\n", selfs.size()];
-    for (u64 x : selfs) [extra appendFormat:@"  0x%llX  %@\n", x, hexs(x, 48)];
+    size_t rawSelfs = selfs.size();
+    {   // a real UObject vtable starts with a pointer to code inside the image
+        std::vector<u64> keep;
+        for (u64 x : selfs) { u64 vt = rv<u64>(x), f0 = vt ? rv<u64>(vt) : 0; if (f0 >= gBase && f0 < iend) keep.push_back(x); }
+        selfs = std::move(keep);
+    }
+    [extra appendFormat:@"\n=== RESCUE ===\nself-referencing objects: %zu raw, %zu with a vtable\n", rawSelfs, selfs.size()];
+    for (size_t k = 0; k < selfs.size() && k < 8; k++) [extra appendFormat:@"  0x%llX  %@\n", selfs[k], hexs(selfs[k], 48)];
     if (selfs.empty()) return false;
+    std::unordered_map<u64, size_t> selIdx; for (size_t k = 0; k < selfs.size(); k++) selIdx[selfs[k]] = k;
     u64 sLo = *std::min_element(selfs.begin(), selfs.end()), sHi = *std::max_element(selfs.begin(), selfs.end());
 
     LOG(@"Rescue 2/5: collecting UClass objects...");
@@ -323,12 +330,13 @@ static bool rescueObjects(Objects &O, u64 &objA, NSMutableString *extra) {
         for (size_t i = 0x10; i + 0x18 <= n && i < cap; i += 8) {
             u64 v = *(const u64 *)(p + i);
             if (v < sLo || v > sHi) continue;
-            for (size_t k = 0; k < selfs.size(); k++) if (v == selfs[k]) {
+            auto it = selIdx.find(v); if (it == selIdx.end()) continue;
+            {
+                size_t k = it->second;
                 const uint8_t *o = p + i - 0x10;
                 u64 vt = *(const u64 *)o; uint32_t ix = *(const uint32_t *)(o + 0xC);
-                if (vt < gBase || vt >= iend || ix >= 0x4000000) break;
+                if (vt < gBase || vt >= iend || ix >= 0x4000000) continue;
                 per[k].push_back({a + i - 0x10, ix, *(const uint32_t *)(o + 0x18), *(const uint32_t *)(o + 0x1C), v, *(const u64 *)(o + 0x20)});
-                break;
             }
         }
     });
