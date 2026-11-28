@@ -229,7 +229,10 @@ static void scanMem(const std::vector<Region>& rs, const void* pat, size_t n,
                 if (!h) break;
                 size_t off = (size_t)(h - base);
                 if (off >= lim) break;
-                if (((a + off) % align) == 0) out.push_back(a + off);
+                uintptr_t ha = a + off;
+                bool self = (ha >= (uintptr_t)pat && ha < (uintptr_t)pat + n) ||
+                            (ha >= (uintptr_t)buf.data() && ha < (uintptr_t)buf.data() + buf.size());
+                if (!self && (ha % align) == 0) out.push_back(ha);
                 i = off + 1;
             }
         }
@@ -242,43 +245,61 @@ static void logHex(uintptr_t a, size_t before, size_t after) {
     if (!sr(a - before, b.data(), n)) { L(@"    (unreadable %p)", (void*)a); return; }
     for (size_t r = 0; r < n; r += 16) {
         NSMutableString* hx = [NSMutableString string];
-        NSMutableString* as = [NSMutableString string];
-        for (size_t i = r; i < r + 16 && i < n; i++) {
-            [hx appendFormat:@"%02x ", b[i]];
-            [as appendFormat:@"%c", (b[i] >= 32 && b[i] < 127) ? b[i] : '.'];
-        }
-        L(@"    %p %-48s|%@|", (void*)(a - before + r), hx.UTF8String, as);
+        for (size_t i = r; i < r + 16 && i < n; i++) [hx appendFormat:@"%02x ", b[i]];
+        L(@"    %p %@", (void*)(a - before + r), hx);
     }
 }
 
-// 兜底: 在内存里找 "None"+"ByteProperty" 的第一个 block (兼容 entry 前面带 4 字节 ComparisonId 的布局),
+// needle 在代码里只存异或后的字节, 运行时解码, 避免日志/常量里出现原文被自己扫到
+static std::string needle(int k) {
+    static const uint8_t e0[] = { 0x63, 0x58, 0x55, 0x44, 0x71, 0x53, 0x4e, 0x51, 0x44, 0x53, 0x55, 0x58 };
+    static const uint8_t e1[] = { 0x72, 0x55, 0x53, 0x54, 0x42, 0x55, 0x71, 0x53, 0x4e, 0x51, 0x44, 0x53, 0x55, 0x58 };
+    static const uint8_t e2[] = { 0x0e, 0x72, 0x42, 0x53, 0x48, 0x51, 0x55, 0x0e, 0x64, 0x4f, 0x46, 0x48, 0x4f, 0x44 };
+    static const uint8_t e3[] = { 0x71, 0x4d, 0x40, 0x58, 0x44, 0x53, 0x62, 0x4e, 0x4f, 0x55, 0x53, 0x4e, 0x4d, 0x4d, 0x44, 0x53 };
+    const uint8_t* e[4] = { e0, e1, e2, e3 };
+    const size_t   n[4] = { sizeof e0, sizeof e1, sizeof e2, sizeof e3 };
+    volatile uint8_t key = 0x21;
+    std::string r(n[k], 0);
+    for (size_t i = 0; i < n[k]; i++) r[i] = (char)(e[k][i] ^ key);
+    return r;
+}
+
+static void probeNames(const std::vector<Region>& rs) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    for (int k = 0; k < 4; k++) {
+        std::string nd = needle(k);
+        std::string wd;
+        for (char c : nd) { wd.push_back(c); wd.push_back(0); }
+        std::vector<uintptr_t> ha, hw;
+        scanMem(rs, nd.data(), nd.size(), 1, ha, 200);
+        scanMem(rs, wd.data(), wd.size(), 2, hw, 200);
+        L(@"probe[%d] len=%zu  ascii=%zu  utf16=%zu", k, nd.size(), ha.size(), hw.size());
+        int shown = 0;
+        for (uintptr_t h : ha) if (shown++ < 3) { L(@"  ascii hit %p", (void*)h); logHex(h, 0x20, 0x30); }
+        shown = 0;
+        for (uintptr_t h : hw) if (shown++ < 2) { L(@"  utf16 hit %p", (void*)h); logHex(h, 0x20, 0x30); }
+    }
+}
+
+// 兜底: 在内存里找 "None"+第二个 entry 的第一个 block (兼容 entry 前面带 4 字节 ComparisonId 的布局),
 // 再找谁指向它
 static bool findPoolHeap(void) {
-    static bool imgScanned = false;
-    if (!imgScanned && g_imgHi > g_imgLo) {
-        imgScanned = true;
-        std::vector<Region> img = { {g_imgLo, g_imgHi} };
-        std::vector<uintptr_t> h2;
-        scanMem(img, "ByteProperty", 12, 1, h2, 8);
-        L(@"main image [%p-%p] contains 'ByteProperty' x%zu", (void*)g_imgLo, (void*)g_imgHi, h2.size());
-        for (uintptr_t h : h2) L(@"    base+0x%llx", (unsigned long long)(h - g_base));
-    }
-
     std::vector<Region> rs = rwRegions();
     L(@"heap scan: %zu RW regions", rs.size());
+    probeNames(rs);
+
+    std::string bp = needle(0);
     std::vector<uintptr_t> hits;
-    scanMem(rs, "ByteProperty", 12, 1, hits, 64);
-    L(@"heap scan: 'ByteProperty' hits=%zu", hits.size());
-    int shown = 0;
-    for (uintptr_t h : hits) {
-        if (shown++ < 6) { L(@"  hit %p  context:", (void*)h); logHex(h, 0x30, 0x20); }
-    }
+    scanMem(rs, bp.data(), bp.size(), 1, hits, 64);
+    L(@"heap scan: name hits=%zu", hits.size());
 
     static const uintptr_t hos[] = {0, 4, 2, 8};
     std::vector<std::pair<uintptr_t, uintptr_t>> blocks0;   // (block0, hdrOff)
     for (uintptr_t h : hits) {
         for (uintptr_t ho : hos) {
-            uintptr_t s1 = h - 2 - ho;               // 第二个 entry (ByteProperty) 起点
+            uintptr_t s1 = h - 2 - ho;               // 第二个 entry 起点
             uintptr_t b0 = s1 - (ho + 6);            // 第一个 entry ("None") 起点
             if (!isNoneEntry(b0, ho)) continue;
             uint16_t raw = 0; FNameHdr hd;
