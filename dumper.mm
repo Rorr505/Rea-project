@@ -21,6 +21,7 @@ static uint64_t  g_stride = 0x18;
 static uintptr_t g_blocks[8192];
 static uint32_t  g_numEl = 0, g_numCh = 0, g_maxEl = 0;
 static int       g_poolOK = 0, g_objsOK = 0, g_objN = 0, g_clsN = 0;
+static uint32_t  g_metaNi = 0;           // "Class" 元类对象的 FName ComparisonIndex (不依赖名字池)
 static uintptr_t g_hdrOff = 0;           // FNameEntry 里 header 之前的字节数 (0 或 4: ComparisonId)
 static uintptr_t g_imgLo = 0, g_imgHi = 0;
 static bool      g_verboseSegs = true;
@@ -162,12 +163,13 @@ static std::string fname(uint32_t id) {
 // FNameEntryAllocator = { FRWLock Lock(大小随平台变化); u32 CurrentBlock; u32 CurrentByteCursor; u8* Blocks[8192]; }
 // 不假设 Lock 的大小: 直接找 Blocks[0] (指向 "None" 条目), 再看它前面 8 字节的 CurrentBlock/Cursor.
 static bool isNoneEntry(uintptr_t b0, uintptr_t ho) {
-    uint16_t raw = 0;
-    if (!b0 || !rd(b0 + ho, raw)) return false;
-    FNameHdr h; memcpy(&h, &raw, 2);
-    if (h.bIsWide || h.Len != 4) return false;
-    char nm[4] = {0};
-    return sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
+    if (!b0) return false;
+    char nm[8] = {0};
+    // 不依赖位域解析: 直接看 header 后面是不是 "None"
+    if (sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0) return true;
+    // 兼容 header 只有 1 字节 / 没有 header 的变体
+    if (sr(b0 + ho, nm, 4) && memcmp(nm, "None", 4) == 0) return true;
+    return false;
 }
 
 // 校验: p 是 Blocks[] 数组地址 (前面 8 字节是 CurrentBlock / CurrentByteCursor)
@@ -175,15 +177,19 @@ static bool acceptBlocks(uintptr_t p, bool verbose) {
     uint32_t cb = 0, cc = 0;
     if (!rd(p - 8, cb) || !rd(p - 4, cc)) return false;
     if (verbose) L(@"  ref @%p  CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
-    if (cb > 8192 || cc == 0 || cc > 0x20000) return false;
-    for (uint32_t i = 0; i <= cb; i++) {
-        uintptr_t bi = 0;
-        if (!rd(p + (uintptr_t)i * 8, bi) || !bi) return false;
-    }
-    uintptr_t nx = 1;
-    if (!rd(p + (uintptr_t)(cb + 1) * 8, nx) || nx != 0) return false;
+    if (cb > 8192 || cc > 0x40000) return false;   // FIX: cursor 可能正好落在块边界
+    // FIX: 不再要求 Blocks[0..cb] 全部非空（UE 允许按需分配/空洞）
+    uintptr_t b0 = 0, b1 = 0;
+    if (!rd(p, b0) || !ptrOk(b0)) return false;
+    if (cb >= 1 && (!rd(p + 8, b1) || !ptrOk(b1))) return false;
     cacheBlocks(p);
-    if (fname(0) != "None") return false;
+    if (fname(0) != "None") {
+        // header 布局可能是这个 build 的变体 -> 打印现场，仍接受候选
+        L(@"acceptBlocks: candidate @%p cb=%u cc=0x%x, but fname(0)!=None, dump block0:", (void*)p, cb, cc);
+        logHex(b0, 0, 0x40);
+        g_pool = p;
+        return true;
+    }
     g_pool = p;
     L(@"FNamePool: Blocks=%p CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
     return true;
@@ -287,6 +293,114 @@ static void probeNames(const std::vector<Region>& rs) {
 // 再找谁指向它
 // 结构特征扫描 (不依赖任何字符串, 名字被加密/混淆时也能定位 Blocks[]):
 //   [u32 CurrentBlock=cb][u32 CurrentByteCursor=cc][ptr Blocks[0..cb] 全非空][Blocks[cb+1]==0]
+static bool probeUObjArray(const std::vector<Region>& rs) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 0x40);
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + 0x40, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 0x40)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - 0x30);
+            for (size_t i = 0; i < lim; i += 8) {
+                uint64_t objs; uint32_t mx, nm, mc, nc;
+                memcpy(&objs, &buf[i + 0x10], 8);
+                memcpy(&mx, &buf[i + 0x20], 4);
+                memcpy(&nm, &buf[i + 0x24], 4);
+                memcpy(&mc, &buf[i + 0x28], 4);
+                memcpy(&nc, &buf[i + 0x2C], 4);
+                if (objs < 0x100000000ULL || (objs >> 40)) continue;
+                if (nm < 1000 || mx < nm || mc == 0 || nc == 0 || nc > mc) continue;
+                // FIX: UE 里 MaxChunks = ceil(MaxElements/65536)，不是整除关系
+                if ((uint64_t)mc * 0x10000 < (uint64_t)mx) continue;
+                // FIX: NumChunks 只需覆盖 NumElements
+                if ((uint64_t)nc * 0x10000 < (uint64_t)nm) continue;
+                uintptr_t c0 = 0;
+                if (!rd((uintptr_t)objs, c0) || !c0) continue;
+                for (uint64_t st : {(uint64_t)0x18, (uint64_t)0x10}) {
+                    int good = 0;
+                    for (int k = 0; k < 32; k++) {
+                        uintptr_t o = 0, c1 = 0, c2 = 0, c3 = 0;
+                        if (rd(c0 + (uintptr_t)k * st, o) && o &&
+                            rd(o + 0x10, c1) && c1 && rd(c1 + 0x10, c2) && c2 &&
+                            rd(c2 + 0x10, c3) && c3 == c2) good++;
+                    }
+                    if (good < 16) continue;
+                    uintptr_t p = a + i;
+                    L(@"UOBJARRAY(name-free) @%p (base+0x%llx) Num=%u Max=%u Chunks=%u stride=0x%llx good=%d/32",
+                      (void*)p, (unsigned long long)(p - g_base), nm, mx, nc,
+                      (unsigned long long)st, good);
+                    // 元类 "Class": ClassPrivate 指向自己
+                    uint32_t lim2 = std::min<uint32_t>(nm, 300000);
+                    int metas = 0;
+                    for (uint32_t n = 0; n < lim2 && metas < 3; n++) {
+                        uintptr_t ch = 0, o = 0, c1 = 0;
+                        if (!rd((uintptr_t)objs + (uintptr_t)(n >> 16) * 8, ch) || !ch) continue;
+                        if (!rd(ch + (uintptr_t)(n & 0xFFFF) * st, o) || !o) continue;
+                        if (!rd(o + 0x10, c1) || c1 != o) continue;
+                        uint32_t ni = 0, nn = 0;
+                        rd(o + 0x18, ni); rd(o + 0x1C, nn);
+                        L(@"  metaclass obj=%p idx=%u NameIndex=0x%x (blk %u off 0x%x) Number=%u",
+                          (void*)o, n, ni, ni >> 16, ni & 0xFFFF, nn);
+                        if (!g_metaNi) g_metaNi = ni;
+                        metas++;
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    L(@"UOBJARRAY(name-free): not found");
+    return false;
+}
+
+// 常量 key 的 XOR / 加法混淆探测: 找和明文 needle 逐字节"差分相同"的串
+static void invProbe(const std::vector<Region>& rs) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    std::string P = needle(0);
+    const size_t n = P.size();
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + n);
+    int shown = 0, total = 0;
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e && shown < 12; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + n, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < n)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - n + 1);
+            for (size_t i = 0; i < lim; i++) {
+                uintptr_t ha = a + i;
+                if (ha >= (uintptr_t)buf.data() && ha < (uintptr_t)buf.data() + buf.size()) continue;
+                const uint8_t* w = &buf[i];
+                for (int mode = 0; mode < 2; mode++) {
+                    uint8_t key = mode == 0 ? (uint8_t)(w[0] ^ (uint8_t)P[0])
+                                            : (uint8_t)(w[0] - (uint8_t)P[0]);
+                    if (key == 0) continue;
+                    bool ok = true;
+                    for (size_t j = 1; j < n && ok; j++) {
+                        uint8_t exp = mode == 0 ? (uint8_t)((uint8_t)P[j] ^ key)
+                                                : (uint8_t)((uint8_t)P[j] + key);
+                        if (w[j] != exp) ok = false;
+                    }
+                    if (!ok) continue;
+                    total++;
+                    if (shown++ < 12) {
+                        L(@"inv hit %p mode=%s key=0x%02x", (void*)ha, mode == 0 ? "xor" : "add", key);
+                        logHex(ha, 0x10, 0x20);
+                    }
+                }
+            }
+        }
+    }
+    L(@"inv probe total=%d", total);
+}
+
 static int sigScan(const std::vector<Region>& rs, const char* tag) {
     const size_t CH = 1u << 20;
     std::vector<uint8_t> buf(CH + 16);
@@ -307,7 +421,7 @@ static int sigScan(const std::vector<Region>& rs, const char* tag) {
                 memcpy(&cb, &buf[i - 8], 4);
                 memcpy(&cc, &buf[i - 4], 4);
                 if (b0 < 0x100000000ULL || (b0 >> 40) || (b0 & 3)) continue;
-                if (cb < 3 || cb > 4000 || cc == 0 || cc > 0x20000 || (cc & 1)) continue;
+                if (cb < 8 || cb > 4000 || cc < 0x400 || cc > 0x20000 || (cc & 1)) continue;
                 bool ok = true;
                 for (uint32_t k = 0; k <= cb && ok; k++) {
                     uintptr_t bk = 0;
@@ -319,6 +433,26 @@ static int sigScan(const std::vector<Region>& rs, const char* tag) {
                 found++;
                 L(@"sig[%s] Blocks=%p (base+0x%llx) CurrentBlock=%u Cursor=0x%x",
                   tag, (void*)p, (unsigned long long)(p - g_base), cb, cc);
+                if (g_metaNi && (g_metaNi >> 16) <= cb) {
+                    uintptr_t bb = 0;
+                    if (rd(p + (uintptr_t)(g_metaNi >> 16) * 8, bb) && bb) {
+                        for (uintptr_t ho : {(uintptr_t)0, (uintptr_t)4}) {
+                            uintptr_t e = bb + (uintptr_t)(g_metaNi & 0xFFFF) * 2 + ho;
+                            uint16_t raw = 0; uint8_t ch[5] = {0};
+                            if (!rd(e, raw)) continue;
+                            FNameHdr hh; memcpy(&hh, &raw, 2);
+                            if (hh.Len != 5 || hh.bIsWide || !sr(e + 2, ch, 5)) continue;
+                            static const char K[5] = {'C','l','a','s','s'};
+                            L(@"  META entry ho=%llu hdr=%04x chars=%02x %02x %02x %02x %02x  xor('Class')=%02x %02x %02x %02x %02x",
+                              (unsigned long long)ho, raw, ch[0], ch[1], ch[2], ch[3], ch[4],
+                              ch[0]^K[0], ch[1]^K[1], ch[2]^K[2], ch[3]^K[3], ch[4]^K[4]);
+                            if (!memcmp(ch, K, 5) && !g_pool) {
+                                g_hdrOff = ho; cacheBlocks(p); g_pool = p;
+                                L(@"  ACCEPT pool Blocks=%p hdrOff=%llu", (void*)p, (unsigned long long)ho);
+                            }
+                        }
+                    }
+                }
                 L(@"  block0 head:");
                 logHex(b0, 0, 0x40);
                 uintptr_t blast = 0;
@@ -338,7 +472,8 @@ static bool findPoolHeap(void) {
     L(@"heap scan: %zu RW regions", rs.size());
     int n = sigScan(rs, "heap");
     L(@"sig[heap] candidates=%d", n);
-    return false;
+    invProbe(rs);
+    return g_pool != 0;
 }
 
 static bool findPool(bool heap) {
@@ -359,8 +494,10 @@ static bool findPool(bool heap) {
     {
         std::vector<Region> dr;
         for (auto& sg : g_segs) dr.push_back({sg.first, sg.second});
+        if (!g_metaNi) probeUObjArray(dr);
         int n = sigScan(dr, "data");
         L(@"sig[data] candidates=%d", n);
+        if (g_pool) return true;
     }
     if (heap) return findPoolHeap();
     return false;
