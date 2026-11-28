@@ -1,839 +1,1019 @@
-// UEDumper — Unreal Engine 4.23+/5 dumper for iOS (arm64)
-// Finds GNames / GUObjectArray / GWorld, dumps Names + Objects, iOS-style UI, export via Files.
+// dumper.mm — UE5 iOS GNames / GUObjectArray 定位 + 全量 dump
+// 编译: GitHub Actions (macos-14, 真 iPhoneOS SDK)
+// 注入: Feather / 轻松签+ / ESign → dylib 必须放成 Evolution.app/dumper.dylib
+#import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <sys/mman.h>
-#include <vector>
+#import <mach/mach.h>
+#include <cstdint>
+#include <cstring>
+#include <cstdarg>
+#include <cstdio>
 #include <string>
-#include <algorithm>
-#include <functional>
+#include <vector>
 #include <unordered_map>
-#include <unordered_set>
+#include <algorithm>
 
-typedef uint64_t u64;
-enum { W_OFF = 1, W_NAMES = 2, W_OBJ = 4 };
+static uintptr_t g_base = 0;
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_segs;
+static uintptr_t g_pool = 0, g_objs = 0, g_uarr = 0;
+static uint64_t  g_stride = 0x18;
+static uintptr_t g_blocks[8192];
+static uint32_t  g_numEl = 0, g_numCh = 0, g_maxEl = 0;
+static int       g_poolOK = 0, g_objsOK = 0, g_objN = 0, g_clsN = 0;
+static uint32_t  g_metaNi = 0;           // "Class" 元类对象的 FName ComparisonIndex (不依赖名字池)
+static uintptr_t g_hdrOff = 0;           // FNameEntry 里 header 之前的字节数 (0 或 4: ComparisonId)
+static uintptr_t g_imgLo = 0, g_imgHi = 0;
+static bool      g_verboseSegs = true;
+static NSString* g_path = nil;
+static NSMutableString* g_out = nil;
+static FILE* g_fp = NULL;
 
-static u64 gBase;
-static void (^gLog)(NSString *);
-#define LOG(...) do { if (gLog) gLog([NSString stringWithFormat:__VA_ARGS__]); } while (0)
-
-// ---------- safe memory ----------
-static bool rd(u64 a, void *b, size_t n) {
-    vm_size_t o = 0;
-    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)b, &o) == KERN_SUCCESS && o == n;
+static void L(NSString* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString* s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
+    if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
+    NSLog(@"[UED] %@", s);
 }
-template <class T> static T rv(u64 a) { T v{}; rd(a, &v, sizeof(T)); return v; }
 
-// ---------- scan writable __DATA of main executable ----------
-struct Seg { u64 a, n; };
-static std::vector<Seg> dataSegs() {
-    std::vector<Seg> out;
-    auto *mh = (const mach_header_64 *)_dyld_get_image_header(0);
-    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
-    auto *lc = (const load_command *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const load_command *)((const uint8_t *)lc + lc->cmdsize))
+// ---------------------------------------------------------------- 安全读
+static inline bool sr(uintptr_t a, void* d, size_t n) {
+    if (!a || a < 0x100000000ULL || (a >> 48) != 0) return false;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                         (vm_size_t)n, (vm_address_t)d, &got);
+    return kr == KERN_SUCCESS && got == (vm_size_t)n;
+}
+template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, sizeof(T)); }
+
+static bool ptrOk(uintptr_t a) {
+    uint32_t t = 0;
+    if (!a || a < 0x100000000ULL || (a >> 48) != 0 || (a & 7)) return false;
+    return sr(a, &t, 4);
+}
+
+// ---------------------------------------------------------------- 段
+static void addImageSegs(const struct mach_header_64* mh, intptr_t slide, const char* path) {
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
         if (lc->cmd == LC_SEGMENT_64) {
-            auto *s = (const segment_command_64 *)lc;
-            if (!strcmp(s->segname, "__DATA")) out.push_back({s->vmaddr + slide, s->vmsize});
-        }
-    return out;
-}
-// cb returns true to stop. p points to >= 32 readable bytes.
-static void scanData(const std::function<bool(u64, const uint8_t *)> &cb) {
-    const size_t CH = 1 << 20, PAD = 32;
-    std::vector<uint8_t> buf(CH + PAD);
-    for (auto &s : dataSegs())
-        for (u64 off = 0; off < s.n; off += CH) {
-            size_t want = (size_t)std::min<u64>(CH + PAD, s.n - off);
-            if (!rd(s.a + off, buf.data(), want)) {
-                memset(buf.data(), 0, want);
-                for (size_t p = 0; p < want; p += 0x4000) rd(s.a + off + p, buf.data() + p, std::min<size_t>(0x4000, want - p));
+            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+            char nm[17] = {0};
+            memcpy(nm, sg->segname, 16);
+            bool skip = !strcmp(nm, "__TEXT") || !strcmp(nm, "__PAGEZERO") ||
+                        !strcmp(nm, "__LINKEDIT");
+            bool isData = !strncmp(nm, "__DATA", 6);
+            bool writable = (sg->initprot & VM_PROT_WRITE) != 0;
+            if (!skip && (isData || writable) && sg->vmsize) {
+                uintptr_t s = (uintptr_t)(sg->vmaddr + slide);
+                g_segs.push_back({s, s + (uintptr_t)sg->vmsize});
+                if (g_verboseSegs)
+                    L(@"  seg %s %p +0x%llx  [%s]", nm, (void*)s,
+                      (unsigned long long)sg->vmsize, path);
             }
-            for (size_t i = 0; i < CH && i + PAD <= want; i += 8)
-                if (cb(s.a + off + i, buf.data() + i)) return;
         }
+        p += lc->cmdsize;
+    }
 }
 
-static u64 imageEnd() {
-    auto *mh = (const mach_header_64 *)_dyld_get_image_header(0);
-    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
-    auto *lc = (const load_command *)(mh + 1); u64 e = 0;
-    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const load_command *)((const uint8_t *)lc + lc->cmdsize))
-        if (lc->cmd == LC_SEGMENT_64) { auto *s = (const segment_command_64 *)lc; if (strcmp(s->segname, "__PAGEZERO")) e = std::max<u64>(e, s->vmaddr + s->vmsize + slide); }
-    return e;
-}
-static size_t gRegs = 0, gBytes = 0;
-// Scan every resident page of every readable region (mincore => untouched/reserved pages are never faulted in).
-static void scanAll(const std::function<void(u64, const uint8_t *, size_t, size_t)> &cb) {
-    const size_t CH = 1 << 20, PAD = 32;
-    std::vector<uint8_t> buf(CH + PAD);
-    u64 bLo = (u64)buf.data();
-    const u64 PG = (u64)vm_page_size;
-    vm_address_t addr = 0; gRegs = 0; gBytes = 0;
-    auto readRange = [&](u64 rs, u64 re) {
-        for (u64 off = rs; off < re; off += CH) {
-            size_t want = (size_t)std::min<u64>(CH + PAD, re - off);
-            if (rd(off, buf.data(), want)) { gBytes += want; cb(off, buf.data(), want, (size_t)std::min<u64>(CH, re - off)); }
-        }
-    };
-    while (true) {
-        vm_size_t size = 0; vm_region_extended_info_data_t ex; mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t obj;
-        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ex, &cnt, &obj) != KERN_SUCCESS) break;
-        u64 start = addr, sz = size; addr += size;
-        vm_region_basic_info_data_64_t bi; mach_msg_type_number_t bc = VM_REGION_BASIC_INFO_COUNT_64; vm_address_t a2 = (vm_address_t)start; vm_size_t s2 = 0;
-        bool readable = vm_region_64(mach_task_self(), &a2, &s2, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &bc, &obj) == KERN_SUCCESS && (bi.protection & VM_PROT_READ);
-        bool skip = !readable || sz < PG || sz > (64ULL << 30) || (start <= bLo && bLo < start + sz);
-        if (!skip) {
-            size_t np = (size_t)(sz / PG);
-            gRegs++;
-            if (ex.pages_swapped_out > 0 && sz <= (512ULL << 20)) {
-                // compressed pages are NOT reported by mincore -> read the whole region (reading faults them back in)
-                readRange(start, start + sz);
-            } else {
-                std::vector<char> vec(np);
-                if (mincore((void *)start, (size_t)sz, vec.data()) == 0) {
-                    size_t i = 0;
-                    while (i < np) {
-                        if (!(vec[i] & MINCORE_INCORE)) { i++; continue; }
-                        size_t j = i; while (j < np && (vec[j] & MINCORE_INCORE)) j++;
-                        readRange(start + (u64)i * PG, start + (u64)j * PG);
-                        i = j;
+static void collectSegs(void) {
+    g_segs.clear();
+    NSString* bp = NSBundle.mainBundle.bundlePath;
+    const char* bundle = bp ? bp.UTF8String : NULL;
+    uint32_t n = _dyld_image_count();
+    if (g_verboseSegs) L(@"images=%u bundle=%s", n, bundle ? bundle : "(nil)");
+
+    for (int pass = 0; pass < 2 && g_segs.empty(); pass++) {
+        for (uint32_t i = 0; i < n; i++) {
+            const char* path = _dyld_get_image_name(i);
+            const struct mach_header* h = _dyld_get_image_header(i);
+            if (!path || !h || h->magic != MH_MAGIC_64) continue;
+            if (i == 0 && !g_base) {
+                g_base = (uintptr_t)h;
+                const struct mach_header_64* m0 = (const struct mach_header_64*)h;
+                intptr_t sl = _dyld_get_image_vmaddr_slide(0);
+                const uint8_t* q = (const uint8_t*)(m0 + 1);
+                g_imgLo = (uintptr_t)-1; g_imgHi = 0;
+                for (uint32_t k = 0; k < m0->ncmds; k++) {
+                    const struct load_command* lc = (const struct load_command*)q;
+                    if (lc->cmd == LC_SEGMENT_64) {
+                        const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                        if (strncmp(sg->segname, "__PAGEZERO", 10) != 0 && sg->vmsize) {
+                            uintptr_t lo = (uintptr_t)(sg->vmaddr + sl);
+                            uintptr_t hi = lo + (uintptr_t)sg->vmsize;
+                            if (lo < g_imgLo) g_imgLo = lo;
+                            if (hi > g_imgHi) g_imgHi = hi;
+                        }
                     }
+                    q += lc->cmdsize;
+                }
+            }
+            if (strstr(path, "dumper")) continue;               // 跳过自己
+            bool inApp = bundle && strstr(path, bundle) != NULL;
+            bool sys = !strncmp(path, "/usr/lib", 8) || !strncmp(path, "/System", 7) ||
+                       !strncmp(path, "/Library", 8) || !strncmp(path, "/private/preboot", 16);
+            // pass 0: 只扫 app 包内的镜像 (主程序 + Frameworks)
+            // pass 1: 兜底, 扫所有非系统镜像
+            if (pass == 0 && !inApp) continue;
+            if (pass == 1 && sys) continue;
+            if (g_verboseSegs) L(@"image[%u] %p %s", i, (void*)h, path);
+            addImageSegs((const struct mach_header_64*)h,
+                         _dyld_get_image_vmaddr_slide(i), path);
+        }
+    }
+    g_verboseSegs = false;
+}
+
+// ---------------------------------------------------------------- FName
+struct FNameHdr { uint16_t bIsWide : 1, ProbeHash : 5, Len : 10; };
+
+static void cacheBlocks(uintptr_t blocksAddr) {
+    memset(g_blocks, 0, sizeof g_blocks);
+    for (int i = 0; i < 8192; i++) {
+        uintptr_t b = 0;
+        if (!rd(blocksAddr + (uintptr_t)i * 8, b)) break;
+        if (!b) break;
+        g_blocks[i] = b;
+    }
+}
+
+static std::string fname(uint32_t id) {
+    uint32_t blk = id >> 16, off = id & 0xFFFF;
+    if (blk >= 8192 || !g_blocks[blk]) return std::string();
+    uintptr_t e = g_blocks[blk] + (uintptr_t)off * 2 + g_hdrOff;
+    uint16_t raw = 0;
+    if (!rd(e, raw)) return std::string();
+    FNameHdr h; memcpy(&h, &raw, 2);
+    if (h.Len == 0 || h.Len > 1000) return std::string();
+    if (h.bIsWide) {
+        uint16_t w[1024];
+        if (!sr(e + 2, w, h.Len * 2)) return std::string();
+        std::string s;
+        for (int i = 0; i < h.Len; i++) s.push_back((char)(w[i] & 0x7F));
+        return s;
+    }
+    char c[1024];
+    if (!sr(e + 2, c, h.Len)) return std::string();
+    return std::string(c, h.Len);
+}
+
+// FNameEntryAllocator = { FRWLock Lock(大小随平台变化); u32 CurrentBlock; u32 CurrentByteCursor; u8* Blocks[8192]; }
+// 不假设 Lock 的大小: 直接找 Blocks[0] (指向 "None" 条目), 再看它前面 8 字节的 CurrentBlock/Cursor.
+static void logHex(uintptr_t a, size_t before, size_t after);   // fwd decl
+
+static bool isNoneEntry(uintptr_t b0, uintptr_t ho) {
+    if (!b0) return false;
+    char nm[5] = {0};
+    // 优先: header + "None"（排除 "LSE_None" 这种字符串表）
+    uint16_t raw = 0;
+    if (rd(b0 + ho, raw)) {
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (!wide && len == 4 && sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0)
+            return true;
+    }
+    // 回退: 只要 "None" 出现在 header 之后，交给 validateBlock0 判定
+    memset(nm, 0, sizeof nm);
+    return sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
+}
+
+// 强验证: block0 里连续 10 个 entry 都必须是合法 ASCII FName，第 0 个必须是 "None"
+static bool validateBlock0(uintptr_t b0, uintptr_t ho) {
+    uintptr_t p = b0;
+    for (int i = 0; i < 10; i++) {
+        uint16_t raw = 0;
+        if (!rd(p + ho, raw)) return false;
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (wide || len < 1 || len > 96) return false;
+        char buf[100];
+        if (!sr(p + ho + 2, buf, len)) return false;
+        for (int j = 0; j < len; j++) {
+            unsigned char c = (unsigned char)buf[j];
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        if (i == 0 && (len != 4 || memcmp(buf, "None", 4) != 0)) return false;
+        uintptr_t step = (uintptr_t)ho + 2 + (uintptr_t)len;
+        if (step & 1) step++;
+        p += step;
+    }
+    return true;
+}
+
+// 校验: p 是 Blocks[] 数组地址 (前面 8 字节是 CurrentBlock / CurrentByteCursor)
+static bool acceptBlocks(uintptr_t p, bool verbose) {
+    uint32_t cb = 0, cc = 0;
+    if (!rd(p - 8, cb) || !rd(p - 4, cc)) return false;
+    if (verbose) L(@"  ref @%p  CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
+    if (cb > 8192 || cc > 0x40000) return false;   // FIX: cursor 可能正好落在块边界
+    // FIX: 不再要求 Blocks[0..cb] 全部非空（UE 允许按需分配/空洞）
+    uintptr_t b0 = 0, b1 = 0;
+    if (!rd(p, b0) || !ptrOk(b0)) return false;
+    if (cb >= 1 && (!rd(p + 8, b1) || !ptrOk(b1))) return false;
+    cacheBlocks(p);
+    if (fname(0) != "None") {
+        // 名字池布局可能不同 -> 用连续 entry 结构再判一次，不通过就继续找下一个
+        if (!validateBlock0(b0, g_hdrOff)) {
+            static int rej = 0;
+            if (rej++ < 20)
+                L(@"reject candidate @%p cb=%u cc=0x%x (block0 不是合法 FName 表)", (void*)p, cb, cc);
+            return false;
+        }
+        L(@"acceptBlocks: header 变体 @%p cb=%u cc=0x%x (validateBlock0 通过)", (void*)p, cb, cc);
+    }
+    g_pool = p;
+    L(@"FNamePool: Blocks=%p CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
+    return true;
+}
+
+struct Region { uintptr_t s, e; };
+
+static std::vector<Region> rwRegions(void) {
+    std::vector<Region> v;
+    vm_address_t a = 0;
+    for (;;) {
+        vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)
+            && a >= 0x100000000ULL && sz)
+            v.push_back({(uintptr_t)a, (uintptr_t)a + (uintptr_t)sz});
+        a += sz;
+        if (!a) break;
+    }
+    return v;
+}
+
+static void scanMem(const std::vector<Region>& rs, const void* pat, size_t n,
+                    size_t align, std::vector<uintptr_t>& out, size_t maxHits) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + n);
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e && out.size() < maxHits; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + n, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < n)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - n + 1);
+            const uint8_t* base = buf.data();
+            size_t i = 0;
+            while (i < lim) {
+                const uint8_t* h = (const uint8_t*)memmem(base + i, lim + n - 1 - i, pat, n);
+                if (!h) break;
+                size_t off = (size_t)(h - base);
+                if (off >= lim) break;
+                uintptr_t ha = a + off;
+                bool self = (ha >= (uintptr_t)pat && ha < (uintptr_t)pat + n) ||
+                            (ha >= (uintptr_t)buf.data() && ha < (uintptr_t)buf.data() + buf.size());
+                if (!self && (ha % align) == 0) out.push_back(ha);
+                i = off + 1;
+            }
+        }
+    }
+}
+
+static void logHex(uintptr_t a, size_t before, size_t after) {
+    size_t n = before + after;
+    std::vector<uint8_t> b(n);
+    if (!sr(a - before, b.data(), n)) { L(@"    (unreadable %p)", (void*)a); return; }
+    for (size_t r = 0; r < n; r += 16) {
+        NSMutableString* hx = [NSMutableString string];
+        for (size_t i = r; i < r + 16 && i < n; i++) [hx appendFormat:@"%02x ", b[i]];
+        L(@"    %p %@", (void*)(a - before + r), hx);
+    }
+}
+
+// needle 在代码里只存异或后的字节, 运行时解码, 避免日志/常量里出现原文被自己扫到
+static std::string needle(int k) {
+    static const uint8_t e0[] = { 0x63, 0x58, 0x55, 0x44, 0x71, 0x53, 0x4e, 0x51, 0x44, 0x53, 0x55, 0x58 };
+    static const uint8_t e1[] = { 0x72, 0x55, 0x53, 0x54, 0x42, 0x55, 0x71, 0x53, 0x4e, 0x51, 0x44, 0x53, 0x55, 0x58 };
+    static const uint8_t e2[] = { 0x0e, 0x72, 0x42, 0x53, 0x48, 0x51, 0x55, 0x0e, 0x64, 0x4f, 0x46, 0x48, 0x4f, 0x44 };
+    static const uint8_t e3[] = { 0x71, 0x4d, 0x40, 0x58, 0x44, 0x53, 0x62, 0x4e, 0x4f, 0x55, 0x53, 0x4e, 0x4d, 0x4d, 0x44, 0x53 };
+    const uint8_t* e[4] = { e0, e1, e2, e3 };
+    const size_t   n[4] = { sizeof e0, sizeof e1, sizeof e2, sizeof e3 };
+    volatile uint8_t key = 0x21;
+    std::string r(n[k], 0);
+    for (size_t i = 0; i < n[k]; i++) r[i] = (char)(e[k][i] ^ key);
+    return r;
+}
+
+static void probeNames(const std::vector<Region>& rs) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    for (int k = 0; k < 4; k++) {
+        std::string nd = needle(k);
+        std::string wd;
+        for (char c : nd) { wd.push_back(c); wd.push_back(0); }
+        std::vector<uintptr_t> ha, hw;
+        scanMem(rs, nd.data(), nd.size(), 1, ha, 200);
+        scanMem(rs, wd.data(), wd.size(), 2, hw, 200);
+        L(@"probe[%d] len=%zu  ascii=%zu  utf16=%zu", k, nd.size(), ha.size(), hw.size());
+        int shown = 0;
+        for (uintptr_t h : ha) if (shown++ < 3) { L(@"  ascii hit %p", (void*)h); logHex(h, 0x20, 0x30); }
+        shown = 0;
+        for (uintptr_t h : hw) if (shown++ < 2) { L(@"  utf16 hit %p", (void*)h); logHex(h, 0x20, 0x30); }
+    }
+}
+
+// 兜底: 在内存里找 "None"+第二个 entry 的第一个 block (兼容 entry 前面带 4 字节 ComparisonId 的布局),
+// 再找谁指向它
+// 结构特征扫描 (不依赖任何字符串, 名字被加密/混淆时也能定位 Blocks[]):
+//   [u32 CurrentBlock=cb][u32 CurrentByteCursor=cc][ptr Blocks[0..cb] 全非空][Blocks[cb+1]==0]
+static bool probeUObjArray(const std::vector<Region>& rs) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 0x40);
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + 0x40, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 0x40)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - 0x30);
+            for (size_t i = 0; i < lim; i += 8) {
+                uint64_t objs; uint32_t mx, nm, mc, nc;
+                memcpy(&objs, &buf[i + 0x10], 8);
+                memcpy(&mx, &buf[i + 0x20], 4);
+                memcpy(&nm, &buf[i + 0x24], 4);
+                memcpy(&mc, &buf[i + 0x28], 4);
+                memcpy(&nc, &buf[i + 0x2C], 4);
+                if (objs < 0x100000000ULL || (objs >> 40)) continue;
+                if (nm < 1000 || mx < nm || mc == 0 || nc == 0 || nc > mc) continue;
+                // FIX: UE 里 MaxChunks = ceil(MaxElements/65536)，不是整除关系
+                if ((uint64_t)mc * 0x10000 < (uint64_t)mx) continue;
+                // FIX: NumChunks 只需覆盖 NumElements
+                if ((uint64_t)nc * 0x10000 < (uint64_t)nm) continue;
+                uintptr_t c0 = 0;
+                if (!rd((uintptr_t)objs, c0) || !c0) continue;
+                for (uint64_t st : {(uint64_t)0x18, (uint64_t)0x10}) {
+                    int good = 0;
+                    for (int k = 0; k < 32; k++) {
+                        uintptr_t o = 0, c1 = 0, c2 = 0, c3 = 0;
+                        if (rd(c0 + (uintptr_t)k * st, o) && o &&
+                            rd(o + 0x10, c1) && c1 && rd(c1 + 0x10, c2) && c2 &&
+                            rd(c2 + 0x10, c3) && c3 == c2) good++;
+                    }
+                    if (good < 16) continue;
+                    uintptr_t p = a + i;
+                    L(@"UOBJARRAY(name-free) @%p (base+0x%llx) Num=%u Max=%u Chunks=%u stride=0x%llx good=%d/32",
+                      (void*)p, (unsigned long long)(p - g_base), nm, mx, nc,
+                      (unsigned long long)st, good);
+                    // 元类 "Class": ClassPrivate 指向自己
+                    uint32_t lim2 = std::min<uint32_t>(nm, 300000);
+                    int metas = 0;
+                    for (uint32_t n = 0; n < lim2 && metas < 3; n++) {
+                        uintptr_t ch = 0, o = 0, c1 = 0;
+                        if (!rd((uintptr_t)objs + (uintptr_t)(n >> 16) * 8, ch) || !ch) continue;
+                        if (!rd(ch + (uintptr_t)(n & 0xFFFF) * st, o) || !o) continue;
+                        if (!rd(o + 0x10, c1) || c1 != o) continue;
+                        uint32_t ni = 0, nn = 0;
+                        rd(o + 0x18, ni); rd(o + 0x1C, nn);
+                        L(@"  metaclass obj=%p idx=%u NameIndex=0x%x (blk %u off 0x%x) Number=%u",
+                          (void*)o, n, ni, ni >> 16, ni & 0xFFFF, nn);
+                        if (!g_metaNi) g_metaNi = ni;
+                        metas++;
+                    }
+                    return true;
                 }
             }
         }
-        if (!addr) break;
     }
-}
-
-// ---------- FNamePool ----------
-static std::string entryStr(const uint8_t *p, int len, bool wide) {
-    if (!wide) return std::string((const char *)p, len);
-    NSString *s = [[NSString alloc] initWithBytes:p length:len * 2 encoding:NSUTF16LittleEndianStringEncoding];
-    return s ? s.UTF8String : "?";
-}
-struct Names {
-    u64 blocksA = 0; int shift = 6; uint32_t curBlock = 0, cursor = 0;
-    std::vector<std::vector<uint8_t>> blocks;
-    bool legacy = false; u64 chunksA = 0; int numEl = 0;
-    mutable std::unordered_map<uint32_t, std::string> cache;
-    // Legacy (UE 4.11-4.22): TNameEntryArray { FNameEntry** Chunks[128]; int NumElements; int NumChunks; }, 16384 per chunk,
-    // FNameEntry { int32 Index; FNameEntry* HashNext; char Name[] } -> name at +0x10
-    std::string getLegacy(uint32_t idx) const {
-        auto it = cache.find(idx); if (it != cache.end()) return it->second;
-        std::string r;
-        u64 ch = rv<u64>(chunksA + (u64)(idx / 16384) * 8);
-        u64 e = ch ? rv<u64>(ch + (u64)(idx % 16384) * 8) : 0;
-        if (e) {
-            int32_t id = rv<int32_t>(e); uint8_t b[258]; size_t got = 0;
-            memset(b, 0, sizeof(b));
-            for (size_t n : {(size_t)256, (size_t)64, (size_t)16}) if (rd(e + 0x10, b, n)) { got = n; break; }
-            if (got) {
-                if (!(id & 1)) r = std::string((const char *)b, strnlen((const char *)b, got));
-                else { int l = 0; while (l < (int)got / 2 - 1 && (b[l * 2] || b[l * 2 + 1])) l++; r = entryStr(b, l, true); }
-            }
-        }
-        cache[idx] = r; return r;
-    }
-    bool loadLegacy(u64 ca) {
-        int ne = rv<int32_t>(ca + 0x400), nc = rv<int32_t>(ca + 0x404);
-        if (ne < 1000 || ne > 0x200000 || nc < 1 || nc > 128) return false;
-        legacy = true; chunksA = ca; numEl = ne; cache.clear();
-        if (getLegacy(0) != "None") { legacy = false; return false; }
-        return true;
-    }
-    // ba = address of Blocks[0] inside FNameEntryAllocator; CurrentBlock/Cursor sit right before it.
-    bool load(u64 ba) {
-        uint32_t cb = rv<uint32_t>(ba - 8), cur = rv<uint32_t>(ba - 4);
-        if (cb > 8000 || cur > 0x20000) return false;
-        std::vector<std::vector<uint8_t>> bl;
-        for (uint32_t i = 0; i <= cb; i++) {
-            u64 bp = rv<u64>(ba + (u64)i * 8);
-            if (!bp) return false;
-            std::vector<uint8_t> b(0x20000);
-            if (!rd(bp, b.data(), b.size())) return false;
-            bl.push_back(std::move(b));
-        }
-        if (memcmp(bl[0].data() + 2, "None", 4)) return false;
-        uint16_t h = *(uint16_t *)bl[0].data();
-        if ((h >> 6) == 4) shift = 6; else if ((h >> 1) == 4) shift = 1; else return false;
-        blocks = std::move(bl); blocksA = ba; curBlock = cb; cursor = cur;
-        return true;
-    }
-    // Signature-free loader: Blocks[] is read until the first null pointer. Caller sets `shift` beforehand and validates by reading names.
-    bool loadRaw(u64 ba) {
-        std::vector<std::vector<uint8_t>> bl;
-        for (uint32_t i = 0; i < 8192; i++) {
-            u64 bp = rv<u64>(ba + (u64)i * 8); if (!bp) break;
-            if (bp < 0x100000000ULL || bp > 0x800000000000ULL) return false;
-            std::vector<uint8_t> b(0x20000);
-            if (!rd(bp, b.data(), b.size())) return false;
-            bl.push_back(std::move(b));
-        }
-        if (bl.empty()) return false;
-        uint32_t cur = rv<uint32_t>(ba - 4);
-        blocks = std::move(bl); blocksA = ba; legacy = false; cache.clear();
-        curBlock = (uint32_t)blocks.size() - 1; cursor = cur <= 0x20000 ? cur : 0x20000;
-        return true;
-    }
-    std::string get(uint32_t idx) const {
-        if (legacy) return getLegacy(idx);
-        size_t bi = idx >> 16, off = (idx & 0xFFFF) * 2;
-        if (bi >= blocks.size()) return "";
-        const uint8_t *p = blocks[bi].data() + off;
-        uint16_t h = *(const uint16_t *)p; int len = h >> shift; bool w = h & 1;
-        if (off + 2 + (size_t)len * (w ? 2 : 1) > 0x20000) return "";
-        return entryStr(p + 2, len, w);
-    }
-    size_t each(const std::function<void(uint32_t, const std::string &)> &f) const {
-        size_t n = 0;
-        if (legacy) { for (int i = 0; i < numEl; i++) { std::string s = getLegacy(i); if (!s.empty()) { f(i, s); n++; } } return n; }
-        for (size_t b = 0; b < blocks.size(); b++) {
-            size_t lim = (b == curBlock) ? cursor : 0x20000, off = 0;
-            while (off + 2 <= lim) {
-                const uint8_t *p = blocks[b].data() + off;
-                uint16_t h = *(const uint16_t *)p; int len = h >> shift; bool w = h & 1;
-                if (!len) break;
-                size_t sz = (2 + (size_t)len * (w ? 2 : 1) + 1) & ~(size_t)1;
-                if (off + sz > 0x20000) break;
-                f((uint32_t)((b << 16) | (off / 2)), entryStr(p + 2, len, w)); n++;
-                off += sz;
-            }
-        }
-        return n;
-    }
-};
-
-// ---------- GUObjectArray (chunked) ----------
-struct OA { u64 objs, pre; int32_t max, num, maxCh, numCh; };
-static bool plausibleOA(const OA &t) {
-    if (t.objs < 0x100000000ULL || t.objs > 0x800000000000ULL || t.num < 1000 || t.num > t.max || t.max > 0x4000000) return false;
-    if (t.maxCh < 1 || t.maxCh > 2048 || t.numCh < 1 || t.numCh > t.maxCh) return false;
-    if (t.numCh < (t.num + 65535) / 65536) return false;   // preallocated arrays have NumChunks == MaxChunks
-    u64 ch = rv<u64>(t.objs); uint8_t tmp[24];
-    return ch && rd(ch, tmp, 24);
-}
-struct Obj { u64 addr; uint32_t idx, name, num; u64 cls, outer; };
-struct Objects {
-    std::vector<Obj> list; int num = 0;
-    void add(std::vector<Obj> &l, const uint8_t *items, int cnt) {
-        for (int j = 0; j < cnt; j++) {
-            u64 o = *(const u64 *)(items + j * 24); if (!o) continue;
-            uint8_t h[0x28]; if (!rd(o, h, 0x28)) continue;
-            l.push_back({o, *(uint32_t *)(h + 0xC), *(uint32_t *)(h + 0x18), *(uint32_t *)(h + 0x1C), *(u64 *)(h + 0x10), *(u64 *)(h + 0x20)});
-        }
-    }
-    // field = &FUObjectArray.ObjObjects (= GUObjectArray + 0x10). flat = FFixedUObjectArray (old UE4), else chunked.
-    bool load(u64 field, bool flat) {
-        std::vector<Obj> l; int n = 0;
-        if (!flat) {
-            OA t; if (!rd(field, &t, 32) || !plausibleOA(t)) return false;
-            n = t.num;
-            for (int ci = 0; ci < t.numCh; ci++) {
-                u64 ch = rv<u64>(t.objs + ci * 8ULL); if (!ch) break;
-                int cnt = std::min(65536, t.num - ci * 65536);
-                if (cnt <= 0) break;
-                std::vector<uint8_t> items((size_t)cnt * 24);
-                if (rd(ch, items.data(), items.size())) add(l, items.data(), cnt);
-            }
-        } else {
-            u64 objs = rv<u64>(field); int mx = rv<int32_t>(field + 8); n = rv<int32_t>(field + 12);
-            if (objs < 0x100000000ULL || n < 1000 || n > mx || mx > 0x4000000) return false;
-            for (int base = 0; base < n; base += 65536) {
-                int cnt = std::min(65536, n - base);
-                std::vector<uint8_t> items((size_t)cnt * 24);
-                if (rd(objs + (u64)base * 24, items.data(), items.size())) add(l, items.data(), cnt);
-            }
-        }
-        list = std::move(l); num = n;
-        return !list.empty();
-    }
-};
-static std::string nm(const Names &N, uint32_t c, uint32_t n) {
-    std::string s = N.get(c); if (n) s += "_" + std::to_string(n - 1); return s;
-}
-
-static std::string findEngineVer() {
-    auto *mh = (const mach_header_64 *)_dyld_get_image_header(0);
-    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
-    auto *lc = (const load_command *)(mh + 1);
-    const size_t CH = 4 << 20, PAD = 64;
-    std::vector<uint8_t> buf(CH + PAD);
-    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const load_command *)((const uint8_t *)lc + lc->cmdsize)) {
-        if (lc->cmd != LC_SEGMENT_64) continue;
-        auto *s = (const segment_command_64 *)lc;
-        if (!strcmp(s->segname, "__PAGEZERO") || !s->filesize) continue;
-        for (u64 off = 0; off < s->filesize; off += CH) {
-            size_t want = (size_t)std::min<u64>(CH + PAD, s->filesize - off);
-            if (!rd(s->vmaddr + slide + off, buf.data(), want)) continue;
-            const char *p = (const char *)buf.data(); size_t left = want;
-            while (left > 8 && (p = (const char *)memmem(p, left, "++UE", 4))) {
-                if (p[4] == '4' || p[4] == '5') {
-                    std::string r; for (int k = 0; k < 40 && p[k] >= 32 && p[k] < 127; k++) r += p[k];
-                    return r;
-                }
-                p += 4; left = want - (size_t)(p - (const char *)buf.data());
-            }
-            static const char w16[] = {'+', 0, '+', 0, 'U', 0, 'E', 0};
-            const char *q = (const char *)buf.data(); size_t lf = want;
-            while (lf > 16 && (q = (const char *)memmem(q, lf, w16, 8))) {
-                if ((q[8] == '4' || q[8] == '5') && q[9] == 0) {
-                    std::string r; for (int k = 0; k < 80 && q[k + 1] == 0 && q[k] >= 32 && q[k] < 127; k += 2) r += q[k];
-                    return r;
-                }
-                q += 8; lf = want - (size_t)(q - (const char *)buf.data());
-            }
-        }
-    }
-    return "";
-}
-
-static NSString *hexs(u64 a, size_t n) {
-    std::vector<uint8_t> b(n); if (!rd(a, b.data(), n)) return @"(unreadable)";
-    NSMutableString *h = [NSMutableString string];
-    for (size_t i = 0; i < n; i++) [h appendFormat:@"%02X%@", b[i], (i % 8 == 7) ? @"  " : @" "];
-    return h;
-}
-
-// Finds GUObjectArray without trusting layout heuristics:
-// 1) the UClass "Class" is the only object whose ClassPrivate (+0x10) points to itself
-// 2) every UClass has ClassPrivate == Class -> collect them (addr, index, name, outer)
-// 3) find the FUObjectItem array that holds those pointers at index*24, then the Objects** that points to it, then the static field that points to that
-static bool rescueObjects(Objects &O, u64 &objA, NSMutableString *extra) {
-    u64 iend = imageEnd();
-    std::vector<u64> selfs;
-    LOG(@"Rescue 1/5: hunting the self-referencing UClass 'Class'...");
-    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-        for (size_t i = 0; i + 0x20 <= n && i < cap; i += 8) {
-            if (*(const u64 *)(p + i + 0x10) != a + i) continue;
-            u64 vt = *(const u64 *)(p + i);
-            if (vt >= gBase && vt < iend && selfs.size() < 50000) selfs.push_back(a + i);
-        }
-    });
-    size_t rawSelfs = selfs.size();
-    {   // a real UObject vtable starts with a pointer to code inside the image
-        std::vector<u64> keep;
-        for (u64 x : selfs) { u64 vt = rv<u64>(x), f0 = vt ? rv<u64>(vt) : 0; if (f0 >= gBase && f0 < iend) keep.push_back(x); }
-        selfs = std::move(keep);
-    }
-    [extra appendFormat:@"\n=== RESCUE ===\nself-referencing objects: %zu raw, %zu with a vtable\n", rawSelfs, selfs.size()];
-    for (size_t k = 0; k < selfs.size() && k < 8; k++) [extra appendFormat:@"  0x%llX  %@\n", selfs[k], hexs(selfs[k], 48)];
-    if (selfs.empty()) return false;
-    std::unordered_map<u64, size_t> selIdx; for (size_t k = 0; k < selfs.size(); k++) selIdx[selfs[k]] = k;
-    u64 sLo = *std::min_element(selfs.begin(), selfs.end()), sHi = *std::max_element(selfs.begin(), selfs.end());
-
-    LOG(@"Rescue 2/5: collecting UClass objects...");
-    std::vector<std::vector<Obj>> per(selfs.size());
-    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-        for (size_t i = 0x10; i + 0x18 <= n && i < cap; i += 8) {
-            u64 v = *(const u64 *)(p + i);
-            if (v < sLo || v > sHi) continue;
-            auto it = selIdx.find(v); if (it == selIdx.end()) continue;
-            {
-                size_t k = it->second;
-                const uint8_t *o = p + i - 0x10;
-                u64 vt = *(const u64 *)o; uint32_t ix = *(const uint32_t *)(o + 0xC);
-                if (vt < gBase || vt >= iend || ix >= 0x4000000) continue;
-                per[k].push_back({a + i - 0x10, ix, *(const uint32_t *)(o + 0x18), *(const uint32_t *)(o + 0x1C), v, *(const u64 *)(o + 0x20)});
-            }
-        }
-    });
-    size_t best = 0; for (size_t k = 1; k < per.size(); k++) if (per[k].size() > per[best].size()) best = k;
-    std::vector<Obj> &cl = per[best];
-    [extra appendFormat:@"Class = 0x%llX with %zu UClass objects\n", selfs[best], cl.size()];
-    for (size_t k = 0; k < cl.size() && k < 10; k++) [extra appendFormat:@"  obj 0x%llX idx=%u nameIdx=0x%X num=%u outer=0x%llX\n", cl[k].addr, cl[k].idx, cl[k].name, cl[k].num, cl[k].outer];
-    if (cl.size() < 100) return false;
-
-    // three objects from the most populated 64K chunk
-    std::unordered_map<uint32_t, std::vector<size_t>> byChunk;
-    for (size_t k = 0; k < cl.size(); k++) byChunk[cl[k].idx / 65536].push_back(k);
-    uint32_t ci = 0; size_t bestN = 0; for (auto &kv : byChunk) if (kv.second.size() > bestN) { bestN = kv.second.size(); ci = kv.first; }
-    auto &g = byChunk[ci]; if (g.size() < 3) return false;
-    Obj o1 = cl[g[0]], o2 = cl[g[g.size() / 2]], o3 = cl[g.back()];
-    if (o1.idx == o2.idx || o2.idx == o3.idx || o1.idx == o3.idx) return false;
-
-    LOG(@"Rescue 3/5: locating the FUObjectItem array...");
-    std::vector<u64> chunkBases;
-    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-        for (size_t i = 0; i + 8 <= n && i < cap; i += 8) {
-            if (*(const u64 *)(p + i) != o1.addr) continue;
-            u64 d1 = (u64)(o1.idx % 65536) * 24, X = a + i; if (X < d1) continue;
-            u64 cb = X - d1;
-            if (rv<u64>(cb + (u64)(o2.idx % 65536) * 24) == o2.addr && rv<u64>(cb + (u64)(o3.idx % 65536) * 24) == o3.addr && chunkBases.size() < 8) chunkBases.push_back(cb);
-        }
-    });
-    [extra appendFormat:@"FUObjectItem chunk bases found: %zu (chunk index %u)\n", chunkBases.size(), ci];
-    if (chunkBases.empty()) return false;
-
-    LOG(@"Rescue 4/5: locating Objects** ...");
-    u64 cLo = *std::min_element(chunkBases.begin(), chunkBases.end()), cHi = *std::max_element(chunkBases.begin(), chunkBases.end());
-    std::vector<std::pair<u64, u64>> objBases;
-    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-        for (size_t i = 0; i + 8 <= n && i < cap; i += 8) {
-            u64 v = *(const u64 *)(p + i); if (v < cLo || v > cHi) continue;
-            for (u64 cb : chunkBases) if (v == cb && a + i >= (u64)ci * 8 && objBases.size() < 8) objBases.push_back({a + i - (u64)ci * 8, cb});
-        }
-    });
-    [extra appendFormat:@"Objects** candidates: %zu\n", objBases.size()];
-    if (objBases.empty()) return false;
-
-    LOG(@"Rescue 5/5: locating static GUObjectArray field...");
-    uint32_t maxIdx = 0; for (auto &o : cl) maxIdx = std::max(maxIdx, o.idx);
-    auto loadChunks = [&](u64 base, int num) {
-        std::vector<Obj> l;
-        for (int c = 0; (int64_t)c * 65536 < num; c++) {
-            u64 ch = rv<u64>(base + c * 8ULL); if (!ch) break;
-            int cnt = std::min(65536, num - c * 65536);
-            std::vector<uint8_t> items((size_t)cnt * 24);
-            if (rd(ch, items.data(), items.size())) O.add(l, items.data(), cnt);
-        }
-        if (l.size() < 100) return false;
-        O.list = std::move(l); O.num = num; return true;
-    };
-    for (auto &ob : objBases) {
-        std::vector<u64> fields;
-        scanData([&](u64 a, const uint8_t *p) { if (*(const u64 *)p == ob.first && fields.size() < 4) fields.push_back(a); return false; });
-        [extra appendFormat:@"Objects**=0x%llX  static fields pointing to it: %zu\n", ob.first, fields.size()];
-        for (u64 f : fields) {
-            [extra appendFormat:@"  field +0x%llX -> GUObjectArray(+0x10 back) +0x%llX\n  raw@field-0x10: %@\n  raw@field    : %@\n", f - gBase, f - 0x10 - gBase, hexs(f - 0x10, 32), hexs(f, 32)];
-            int mx = rv<int32_t>(f + 0x10), nu = rv<int32_t>(f + 0x14);
-            int num = (nu >= 1000 && nu <= mx) ? nu : (int)((maxIdx / 65536 + 1) * 65536);
-            if (loadChunks(ob.first, num)) { objA = f - 0x10; [extra appendFormat:@"GUObjectArray accepted: +0x%llX, %d objects (Num field %d)\n", objA - gBase, O.num, nu]; return true; }
-        }
-        // no static pointer found: still use the runtime Objects** so names can be derived
-        int num = (int)((maxIdx / 65536 + 1) * 65536);
-        if (loadChunks(ob.first, num)) { objA = ob.first; [extra appendString:@"No static GUObjectArray field found; objects loaded from runtime Objects** (offset below is NOT static)\n"]; return true; }
-    }
+    L(@"UOBJARRAY(name-free): not found");
     return false;
 }
 
-// ---------- main job ----------
-static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
-    gBase = (u64)_dyld_get_image_header(0);
-    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    LOG(@"Image base: 0x%llX", gBase);
-    std::string ev = findEngineVer();
-    LOG(@"Engine: %s", ev.empty() ? "(no ++UE string found - may not be UE)" : ev.c_str());
-    Names N; Objects O; u64 blocksA = 0, objA = 0; int noneHits = 0, legHits = 0; size_t nCands = 0; u64 legRef = 0; bool legPtr = false; size_t heapB0 = 0, ptrHits = 0; NSMutableString *extra = [NSMutableString string];
-    std::vector<std::pair<u64, bool>> cands;
-    static const u64 lockSz[] = {0xD0, 0x10, 0x30, 0x28};   // Blocks[] offset inside pool: iOS(pthread_rwlock 200B), small lock, Android...
-    if (nOff) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) { if (!c) continue; for (u64 l : lockSz) if (N.load(c + l)) { blocksA = c + l; break; } if (blocksA) break; }
-    if (nOff && !blocksA) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) if (c && N.loadLegacy(c)) { blocksA = c; legRef = gBase + nOff; legPtr = c != gBase + nOff; break; }
-    if (oOff) for (u64 c : {gBase + oOff, rv<u64>(gBase + oOff)}) { if (!c) continue; for (bool fl : {false, true}) if (O.load(c + 0x10, fl)) { objA = c; break; } if (objA) break; }
-    if (nOff && !blocksA) LOG(@"! manual GNames offset invalid, scanning...");
-    if (oOff && !objA) LOG(@"! manual GObjects offset invalid, scanning...");
-    if (!blocksA || !objA) {
-        auto segs = dataSegs(); u64 tot = 0; for (auto &s : segs) tot += s.n;
-        LOG(@"Scanning __DATA: %zu seg, %llu MB (can take a while)...", segs.size(), tot >> 20);
-        scanData([&](u64 a, const uint8_t *p) {
-            if (!blocksA) {
-                u64 v = *(const u64 *)p;
-                if (v > 0x100000000ULL && v < 0x800000000000ULL && !(v & 7)) {
-                    uint8_t h[6];
-                    if (rd(v, h, 6) && !memcmp(h + 2, "None", 4)) {
-                        uint16_t hh = *(uint16_t *)h;
-                        if ((hh >> 6) == 4 || (hh >> 1) == 4) { noneHits++; if (N.load(a)) blocksA = a; }
+// 常量 key 的 XOR / 加法混淆探测: 找和明文 needle 逐字节"差分相同"的串
+static void invProbe(const std::vector<Region>& rs) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    std::string P = needle(0);
+    const size_t n = P.size();
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + n);
+    int shown = 0, total = 0;
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e && shown < 12; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + n, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < n)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - n + 1);
+            for (size_t i = 0; i < lim; i++) {
+                uintptr_t ha = a + i;
+                if (ha >= (uintptr_t)buf.data() && ha < (uintptr_t)buf.data() + buf.size()) continue;
+                const uint8_t* w = &buf[i];
+                for (int mode = 0; mode < 2; mode++) {
+                    uint8_t key = mode == 0 ? (uint8_t)(w[0] ^ (uint8_t)P[0])
+                                            : (uint8_t)(w[0] - (uint8_t)P[0]);
+                    if (key == 0) continue;
+                    bool ok = true;
+                    for (size_t j = 1; j < n && ok; j++) {
+                        uint8_t exp = mode == 0 ? (uint8_t)((uint8_t)P[j] ^ key)
+                                                : (uint8_t)((uint8_t)P[j] + key);
+                        if (w[j] != exp) ok = false;
                     }
-                    if (!blocksA) {   // legacy TNameEntryArray: E = table embedded at a, P = pointer at a -> table
-                        u64 x = rv<u64>(v); uint8_t n5[5];
-                        if (x > 0x100000000ULL && x < 0x800000000000ULL) {
-                            if (rd(x + 0x10, n5, 5) && !memcmp(n5, "None", 5)) { legHits++; if (N.loadLegacy(a)) { blocksA = a; legRef = a; legPtr = false; } }
-                            if (!blocksA) {
-                                u64 y = rv<u64>(x);
-                                if (y > 0x100000000ULL && y < 0x800000000000ULL && rd(y + 0x10, n5, 5) && !memcmp(n5, "None", 5)) { legHits++; if (N.loadLegacy(v)) { blocksA = v; legRef = a; legPtr = true; } }
+                    if (!ok) continue;
+                    total++;
+                    if (shown++ < 12) {
+                        L(@"inv hit %p mode=%s key=0x%02x", (void*)ha, mode == 0 ? "xor" : "add", key);
+                        logHex(ha, 0x10, 0x20);
+                    }
+                }
+            }
+        }
+    }
+    L(@"inv probe total=%d", total);
+}
+
+static int sigScan(const std::vector<Region>& rs, const char* tag) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 16);
+    int found = 0;
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e && found < 10; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + 16, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 24)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - 8);
+            for (size_t i = 8; i < lim; i += 8) {
+                uintptr_t p = a + i;
+                if (p & 7) continue;
+                uint64_t b0; uint32_t cb, cc;
+                memcpy(&b0, &buf[i], 8);
+                memcpy(&cb, &buf[i - 8], 4);
+                memcpy(&cc, &buf[i - 4], 4);
+                if (b0 < 0x100000000ULL || (b0 >> 40) || (b0 & 3)) continue;
+                if (cb < 8 || cb > 4000 || cc < 0x400 || cc > 0x20000 || (cc & 1)) continue;
+                bool ok = true;
+                for (uint32_t k = 0; k <= cb && ok; k++) {
+                    uintptr_t bk = 0;
+                    if (!rd(p + (uintptr_t)k * 8, bk) || bk < 0x100000000ULL || (bk >> 40) || (bk & 3))
+                        ok = false;
+                }
+                uintptr_t nx = 1;
+                if (!ok || !rd(p + (uintptr_t)(cb + 1) * 8, nx) || nx != 0) continue;
+                found++;
+                L(@"sig[%s] Blocks=%p (base+0x%llx) CurrentBlock=%u Cursor=0x%x",
+                  tag, (void*)p, (unsigned long long)(p - g_base), cb, cc);
+                if (g_metaNi && (g_metaNi >> 16) <= cb) {
+                    uintptr_t bb = 0;
+                    if (rd(p + (uintptr_t)(g_metaNi >> 16) * 8, bb) && bb) {
+                        for (uintptr_t ho : {(uintptr_t)0, (uintptr_t)4}) {
+                            uintptr_t e = bb + (uintptr_t)(g_metaNi & 0xFFFF) * 2 + ho;
+                            uint16_t raw = 0; uint8_t ch[5] = {0};
+                            if (!rd(e, raw)) continue;
+                            FNameHdr hh; memcpy(&hh, &raw, 2);
+                            if (hh.Len != 5 || hh.bIsWide || !sr(e + 2, ch, 5)) continue;
+                            static const char K[5] = {'C','l','a','s','s'};
+                            L(@"  META entry ho=%llu hdr=%04x chars=%02x %02x %02x %02x %02x  xor('Class')=%02x %02x %02x %02x %02x",
+                              (unsigned long long)ho, raw, ch[0], ch[1], ch[2], ch[3], ch[4],
+                              ch[0]^K[0], ch[1]^K[1], ch[2]^K[2], ch[3]^K[3], ch[4]^K[4]);
+                            if (!memcmp(ch, K, 5) && !g_pool) {
+                                g_hdrOff = ho; cacheBlocks(p); g_pool = p;
+                                L(@"  ACCEPT pool Blocks=%p hdrOff=%llu", (void*)p, (unsigned long long)ho);
                             }
                         }
                     }
                 }
-            }
-            if (!objA && cands.size() < 256) {
-                if (plausibleOA(*(const OA *)p)) cands.push_back({a, false});
-                else {
-                    u64 o = *(const u64 *)p; int32_t mx = *(const int32_t *)(p + 8), nu = *(const int32_t *)(p + 12);
-                    if (o > 0x100000000ULL && o < 0x800000000000ULL && !(o & 7) && nu >= 1000 && nu <= mx && mx <= 0x4000000) cands.push_back({a, true});
+                L(@"  block0 head:");
+                logHex(b0, 0, 0x40);
+                uintptr_t blast = 0;
+                if (rd(p + (uintptr_t)cb * 8, blast)) {
+                    L(@"  block[%u] head:", cb);
+                    logHex(blast, 0, 0x20);
                 }
-            }
-            return false;
-        });
-        nCands = cands.size();
-        if (!blocksA) {   // fallback: name pool may live on the heap -> find block 0 by content ("None","ByteProperty"), then the pointer to it
-            LOG(@"Static scan failed. Heap scan for name pool (can take a while)...");
-            std::unordered_set<u64> b0; std::vector<u64> raw;
-            scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-                const uint8_t *q = p; size_t left = n;
-                while (left >= 32 && (q = (const uint8_t *)memmem(q, left, "ByteProperty", 12))) {
-                    size_t i = q - p;
-                    if (i < cap && i + 26 <= n && !memcmp(q + 14, "IntProperty", 11)) { if (raw.size() < 16) raw.push_back(a + i); }
-                    if (i < cap && i >= 8 && !memcmp(q - 6, "None", 4)) b0.insert(a + i - 8);
-                    q++; left = n - (size_t)(q - p);
-                }
-            });
-            heapB0 = b0.size(); LOG(@"Scanned %zu regions, %zu MB. Name block-0 candidates: %zu (raw sequence hits: %zu)", gRegs, gBytes >> 20, heapB0, raw.size());
-            [extra appendFormat:@"Heap scan: %zu regions, %zu MB read; 'ByteProperty,IntProperty' sequence hits: %zu\n", gRegs, gBytes >> 20, raw.size()];
-            for (u64 r : raw) [extra appendFormat:@"  sequence at runtime 0x%llX%@\n", r, (r >= gBase && r < imageEnd()) ? @" (inside the executable image)" : @" (heap)"];
-            for (u64 b : b0) [extra appendFormat:@"  block-0 candidate: 0x%llX\n", b];
-            if (!b0.empty()) {
-                std::vector<u64> bv(b0.begin(), b0.end());
-                scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-                    if (blocksA) return;
-                    for (size_t i = 0; i + 8 <= n && i < cap; i += 8) {
-                        u64 v = *(const u64 *)(p + i);
-                        if (v < 0x100000000ULL) continue;
-                        for (u64 b : bv) if (v == b) { ptrHits++; if (N.load(a + i)) { blocksA = a + i; return; } }
-                    }
-                });
-            }
-            u64 iend = imageEnd();
-            if (blocksA && (blocksA < gBase || blocksA >= iend)) {
-                LOG(@"Name pool is on the heap; looking for the global pointer to it...");
-                std::vector<u64> pv = {blocksA - 0xD0, blocksA - 0x10, blocksA - 0x30, blocksA - 0x28};
-                [extra appendFormat:@"Name pool lives on the HEAP (Blocks[] at runtime 0x%llX), so GNames is a global pointer:\n", blocksA];
-                int found = 0;
-                scanData([&](u64 a, const uint8_t *p) {
-                    u64 v = *(const u64 *)p;
-                    for (size_t k = 0; k < pv.size(); k++) if (v == pv[k]) {
-                        static const u64 L[] = {0xD0, 0x10, 0x30, 0x28};
-                        [extra appendFormat:@"GNames global ptr      : 0x%llX  (pool = Blocks-0x%llX)\n", a - gBase, L[k]]; found++;
-                    }
-                    return found >= 8;
-                });
-                if (!found) [extra appendString:@"(no static pointer to the pool found; it may be reached some other way)\n"];
-            }
-        }
-        auto good = [&](const Objects &t) {
-            if (!blocksA) return false;
-            int ok = 0, n = 0;
-            for (auto &o : t.list) {
-                if (n >= 100) break; n++;
-                std::string s = N.get(o.name); bool pr = !s.empty();
-                for (unsigned char ch : s) if (ch < 32 || ch > 126) { pr = false; break; }
-                if (pr) ok++;
-            }
-            return n >= 20 && ok * 10 >= n * 9;
-        };
-        // Structural check (no names needed): every object's class chain must reach a UClass whose class is itself.
-        auto structOK = [&](const Objects &t) {
-            int ok = 0, n = 0;
-            for (auto &o : t.list) {
-                if (n >= 200) break; n++;
-                u64 c = o.cls;
-                for (int h = 0; h < 5 && c > 0x100000000ULL && c < 0x800000000000ULL; h++) {
-                    u64 nx = rv<u64>(c + 0x10);
-                    if (nx == c) { ok++; break; }
-                    c = nx;
-                }
-            }
-            return n >= 50 && ok * 10 >= n * 9;
-        };
-        std::stable_sort(cands.begin(), cands.end(), [](const std::pair<u64, bool> &a, const std::pair<u64, bool> &b) { return !a.second && b.second; });
-        if (!objA) for (auto &c : cands) { Objects t; if (t.load(c.first, c.second) && (blocksA ? good(t) : structOK(t))) { O = std::move(t); objA = c.first - 0x10; break; } }
-
-        if (!objA) { Objects t; u64 oa = 0; if (rescueObjects(t, oa, extra)) { O = std::move(t); objA = oa; } }
-
-        // GNames fallback: find Blocks[] by checking that name indices of real UObjects resolve to readable ASCII names.
-        if (!blocksA && objA) {
-            LOG(@"GNames signature search failed -> deriving from %d live objects (scanning __DATA)...", O.num);
-            std::vector<uint32_t> smp; std::unordered_set<uint32_t> seen;
-            for (auto &o : O.list) { if (smp.size() >= 8) break; if (o.name && (o.name >> 16) == 0 && seen.insert(o.name).second) smp.push_back(o.name); }
-            if (smp.size() >= 6) {
-                auto sampleOK = [&](u64 bp, uint32_t idx, int sh) {
-                    uint8_t b[66]; if (!rd(bp + (u64)(idx & 0xFFFF) * 2, b, sizeof b)) return false;
-                    uint16_t h = *(uint16_t *)b; int len = h >> sh;
-                    if ((h & 1) || len < 1 || len > 255) return false;
-                    for (int k = 0; k < std::min(len, 62); k++) if (b[2 + k] < 32 || b[2 + k] > 126) return false;
-                    return true;
-                };
-                scanData([&](u64 a, const uint8_t *p) {
-                    u64 bp = *(const u64 *)p;
-                    if (bp < 0x100000000ULL || bp > 0x800000000000ULL || (bp & 1)) return false;
-                    for (int sh : {6, 1}) {
-                        bool ok = true;
-                        for (size_t k = 0; k < 6 && ok; k++) ok = sampleOK(bp, smp[k], sh);
-                        if (!ok) continue;
-                        Names t; t.shift = sh;
-                        if (!t.loadRaw(a)) continue;
-                        int okc = 0, n = 0;
-                        for (auto &o : O.list) {
-                            if (n >= 300) break; n++;
-                            std::string str = t.get(o.name); bool pr = !str.empty();
-                            for (unsigned char ch : str) if (ch < 32 || ch > 126) { pr = false; break; }
-                            if (pr) okc++;
-                        }
-                        if (n >= 20 && okc * 10 >= n * 9) { N = std::move(t); blocksA = a; return true; }
-                    }
-                    return false;
-                });
-                if (blocksA) { LOG(@"GNames derived: Blocks[] at +0x%llX", blocksA - gBase); [extra appendString:@"GNames found by validating names of live UObjects (name pool has no standard 'None' signature in this build)\n"]; }
-            } else LOG(@"Not enough block-0 names among objects to derive GNames");
-        }
-    }
-    if (!blocksA || !objA) {
-        LOG(@"Collecting diagnostics...");
-        [extra appendString:@"\n=== DIAG objects ===\n"];
-        for (size_t ci = 0; ci < cands.size() && ci < 6; ci++) {
-            u64 f = cands[ci].first; bool fl = cands[ci].second;
-            [extra appendFormat:@"cand field +0x%llX flat=%d\n  raw@field-0x10: %@\n  raw@field+0x10: %@\n", f - gBase, fl, hexs(f - 0x10, 32), hexs(f + 0x10, 32)];
-            for (int mode2 = 0; mode2 < 3; mode2++) {
-                u64 ff = mode2 == 2 ? f - 8 : f; bool flat2 = mode2 == 1 ? true : (mode2 == 2 ? false : fl);
-                Objects t; bool ok = t.load(ff, flat2);
-                [extra appendFormat:@"  try field=+0x%llX flat=%d -> load=%d items=%zu\n", ff - gBase, flat2, ok, t.list.size()];
-                if (ok) for (size_t k = 0; k < t.list.size() && k < 3; k++) {
-                    auto &o = t.list[k];
-                    [extra appendFormat:@"    obj %@ cls=0x%llX name=0x%X outer=0x%llX | cls->cls=0x%llX\n", hexs(o.addr, 0x28), o.cls, o.name, o.outer, rv<u64>(o.cls + 0x10)];
-                }
-                if (ok) break;
-            }
-        }
-        if (objA && !blocksA) {
-            [extra appendString:@"\n=== DIAG live object name indices (first 24) ===\n"];
-            for (size_t k = 0; k < O.list.size() && k < 24; k++) [extra appendFormat:@"  idx=%u nameIdx=0x%X num=%u\n", O.list[k].idx, O.list[k].name, O.list[k].num];
-        }
-        if (!blocksA) {
-            [extra appendString:@"\n=== DIAG name strings in heap ===\n"];
-            struct Nd { const char *s; size_t n; int cnt; std::vector<u64> at; };
-            static const char w16b[] = {'B',0,'y',0,'t',0,'e',0,'P',0,'r',0,'o',0,'p',0,'e',0,'r',0,'t',0,'y',0};
-            std::vector<Nd> nd = { {"ByteProperty", 12, 0, {}}, {w16b, 24, 0, {}}, {"/Script/CoreUObject", 19, 0, {}}, {"BoolProperty", 12, 0, {}} };
-            scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
-                for (auto &d : nd) {
-                    const uint8_t *q = p; size_t left = n;
-                    while (left >= d.n && (q = (const uint8_t *)memmem(q, left, d.s, d.n))) {
-                        size_t i = q - p; if (i >= cap) break;
-                        d.cnt++; if (d.at.size() < (d.n == 12 && d.s[0] == 'B' && d.s[1] == 'y' ? 12 : 2)) d.at.push_back(a + i);
-                        q++; left = n - (size_t)(q - p);
-                    }
-                }
-            });
-            const char *lbl[] = {"ByteProperty(ascii)", "ByteProperty(utf16)", "/Script/CoreUObject", "BoolProperty"};
-            for (size_t k = 0; k < nd.size(); k++) {
-                [extra appendFormat:@"%s: %d hits\n", lbl[k], nd[k].cnt];
-                for (u64 h : nd[k].at) [extra appendFormat:@"  @0x%llX: %@\n", h, hexs(h - 16, 64)];
+                if (found >= 10) break;
             }
         }
     }
-    NSMutableString *off = [NSMutableString string];
-    [off appendFormat:@"Image base (runtime): 0x%llX\nASLR slide: 0x%lX\nEngine: %s\n\n", gBase, (long)_dyld_get_image_vmaddr_slide(0), ev.empty() ? "(no ++UE string found)" : ev.c_str()];
-    if (blocksA && N.legacy) {
-        LOG(@"GNames (legacy UE<4.23): +0x%llX %@", legRef - gBase, legPtr ? @"(pointer to table)" : @"(table itself)");
-        [off appendFormat:@"GNames (legacy TNameEntryArray, UE<4.23): 0x%llX  (%@)\nNum names: %d\n", legRef - gBase, legPtr ? @"global holds a pointer to the table" : @"table itself", N.numEl];
-    } else if (blocksA) {
-        LOG(@"Name Blocks[]: +0x%llX", blocksA - gBase);
-        [off appendFormat:@"FNamePool Blocks[]  : 0x%llX  (runtime 0x%llX)\nGNames (iOS, rwlock 200B = Blocks-0xD0): 0x%llX\nGNames (if Blocks-0x10)               : 0x%llX\n", blocksA - gBase, blocksA, blocksA - 0xD0 - gBase, blocksA - 0x10 - gBase];
-    } else { LOG(@"GNames not found (static None hits: new %d, legacy %d; heap block0: %zu, ptr hits: %zu)", noneHits, legHits, heapB0, ptrHits); [off appendFormat:@"GNames: NOT FOUND (static None hits: new-pool %d, legacy %d; heap block-0 candidates: %zu, pointers to them: %zu)\n", noneHits, legHits, heapB0, ptrHits]; }
-    [off appendString:extra];
-    if (objA) { LOG(@"GObjects: +0x%llX  (%d objs)", objA - gBase, O.num); [off appendFormat:@"GUObjectArray      : 0x%llX  (runtime 0x%llX)\nNum objects: %d\n", objA - gBase, objA, O.num]; }
-    else {
-        LOG(@"GObjects not verified (candidates: %zu)", nCands); [off appendFormat:@"GUObjectArray: NOT VERIFIED (candidates: %zu; accepted only when object names can be read)\n", nCands];
-        for (size_t i = 0; i < cands.size() && i < 5; i++) [off appendFormat:@"  unverified candidate: 0x%llX%s\n", cands[i].first - 0x10 - gBase, cands[i].second ? " (flat)" : ""];
-    }
-    if (blocksA && !N.legacy) [off appendFormat:@"Name blocks: %zu, header len shift: %d (%@)\n", N.blocks.size(), N.shift, N.shift == 6 ? @"UE4.25+/UE5" : @"UE4.23-4.24"];
-    [off appendString:@"\nUObject layout: vtable 0x0 | flags 0x8 | index 0xC | class 0x10 | name 0x18 | outer 0x20\n"];
-
-    if (blocksA && objA) {
-        std::unordered_map<u64, size_t> idx; for (size_t i = 0; i < O.list.size(); i++) idx[O.list[i].addr] = i;
-        std::unordered_set<u64> worlds;
-        for (auto &o : O.list) {
-            auto it = idx.find(o.cls); if (it == idx.end()) continue;
-            if (N.get(O.list[it->second].name) == "World" && N.get(o.name).rfind("Default__", 0) != 0) worlds.insert(o.addr);
-        }
-        std::vector<u64> hits;
-        if (!worlds.empty() && (mode & W_OFF)) {
-            LOG(@"Searching GWorld (%zu World objects)...", worlds.size());
-            scanData([&](u64 a, const uint8_t *p) { if (worlds.count(*(const u64 *)p)) hits.push_back(a - gBase); return hits.size() > 16; });
-        }
-        [off appendString:@"\n"];
-        for (u64 h : hits) { LOG(@"GWorld? : +0x%llX", h); [off appendFormat:@"GWorld candidate    : 0x%llX\n", h]; }
-        if (hits.empty()) [off appendString:@"GWorld: no static pointer found (load a map first)\n"];
-
-        if (mode & W_OBJ) {
-            LOG(@"Writing Objects.txt...");
-            FILE *f = fopen([dir stringByAppendingPathComponent:@"Objects.txt"].UTF8String, "w");
-            for (auto &o : O.list) {
-                auto ci = idx.find(o.cls);
-                std::string cn = ci == idx.end() ? "?" : nm(N, O.list[ci->second].name, O.list[ci->second].num);
-                std::string path = nm(N, o.name, o.num); u64 ou = o.outer;
-                for (int d = 0; ou && d < 12; d++) {
-                    auto it = idx.find(ou); if (it == idx.end()) break;
-                    path = nm(N, O.list[it->second].name, O.list[it->second].num) + "." + path;
-                    ou = O.list[it->second].outer;
-                }
-                fprintf(f, "[%07u] %s %s  0x%llX +0x%llX\n", o.idx, cn.c_str(), path.c_str(), o.addr, o.addr - gBase);
-            }
-            fclose(f);
-        }
-    }
-    if ((mode & W_NAMES) && blocksA) {
-        LOG(@"Writing Names.txt...");
-        FILE *f = fopen([dir stringByAppendingPathComponent:@"Names.txt"].UTF8String, "w");
-        size_t n = N.each([&](uint32_t i, const std::string &s) { fprintf(f, "[%07X] %s\n", i, s.c_str()); });
-        fclose(f); LOG(@"%zu names", n);
-    }
-    [off appendString:@"\nModules:\n"];
-    for (uint32_t i = 0; i < _dyld_image_count() && i < 400; i++) {
-        const char *nmI = _dyld_get_image_name(i);
-        if (!nmI || (!strstr(nmI, "/containers/") && !strstr(nmI, "/Bundle/"))) continue;
-        [off appendFormat:@"0x%llX  %s\n", (u64)_dyld_get_image_header(i), nmI];
-    }
-    [off writeToFile:[dir stringByAppendingPathComponent:@"Offsets.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    LOG(@"Done. Tap Export to save to Files.");
+    return found;
 }
 
-// ---------- iOS-style UI ----------
-static UIWindow *keyWin() {
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
-        if ([s isKindOfClass:UIWindowScene.class] && s.activationState == UISceneActivationStateForegroundActive)
-            for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) return w;
+static bool findPoolHeap(void) {
+    std::vector<Region> rs = rwRegions();
+    L(@"heap scan: %zu RW regions", rs.size());
+    int n = sigScan(rs, "heap");
+    L(@"sig[heap] candidates=%d", n);
+    invProbe(rs);
+    return g_pool != 0;
+}
+
+static bool findPool(bool heap) {
+    int cand = 0;
+    for (uintptr_t ho : {(uintptr_t)0, (uintptr_t)4}) {
+        g_hdrOff = ho;
+        const size_t CH = 1u << 20;          // 1MB 分块: 单次读 3MB+ 会 KERN_FAILURE
+        for (auto& sg : g_segs) {
+            size_t sz = (size_t)(sg.second - sg.first);
+            if (sz < 24) continue;
+            std::vector<uint8_t> buf(CH + 64);
+            for (uintptr_t a = sg.first; a + 8 < sg.second; a += CH) {
+                size_t want = (size_t)std::min<uintptr_t>(CH + 8, sg.second - a);
+                vm_size_t got = 0;
+                kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                                     (vm_size_t)want,
+                                                     (vm_address_t)buf.data(), &got);
+                if (kr != KERN_SUCCESS || got < 16) {
+                    static int logged = 0;
+                    if (logged++ < 4)
+                        L(@"  scan chunk FAIL @%p kr=%d got=%zu", (void*)a, (int)kr, (size_t)got);
+                    continue;
+                }
+                size_t n = (size_t)got;
+                for (size_t i = 8; i + 8 <= n; i += 8) {
+                    uintptr_t b0 = 0;
+                    memcpy(&b0, &buf[i], 8);
+                    if (b0 < 0x100000000ULL || (b0 >> 48) || (b0 & 7)) continue;
+                    if (!isNoneEntry(b0, ho)) continue;
+                    cand++;
+                    if (acceptBlocks(a + i, false)) return true;
+                }
+            }
+        }
+    }
+    g_hdrOff = 0;
+    L(@"findPool: data-seg 'None' pointer candidates=%d", cand);
+    {
+        std::vector<Region> dr;
+        for (auto& sg : g_segs) dr.push_back({sg.first, sg.second});
+        if (!g_metaNi) probeUObjArray(dr);
+        int n = sigScan(dr, "data");
+        L(@"sig[data] candidates=%d", n);
+        if (g_pool) return true;
+    }
+    if (heap) return findPoolHeap();
+    return false;
+}
+
+// ---------------------------------------------------------------- UObject
+struct Obj {
+    uintptr_t addr = 0, cls = 0, outer = 0;
+    uint32_t  ni = 0; int32_t nn = 0;
+    std::string name, cname;
+};
+
+static bool readObj(uintptr_t a, Obj& o) {
+    uint8_t b[0x28];
+    if (!sr(a, b, sizeof b)) return false;
+    o.addr = a;
+    o.cls   = *(uintptr_t*)(b + 0x10);
+    o.ni    = *(uint32_t*)(b + 0x18);
+    o.nn    = (int32_t)*(uint32_t*)(b + 0x1C);
+    o.outer = *(uintptr_t*)(b + 0x20);
+    if (!ptrOk(o.cls)) return false;
+    o.name = fname(o.ni);
+    return !o.name.empty();
+}
+static void clsName(Obj& o) {
+    uint32_t i = 0;
+    if (!rd(o.cls + 0x18, i)) { o.cname = "?"; return; }
+    o.cname = fname(i);
+    if (o.cname.empty()) o.cname = "?";
+}
+
+static bool probeArray(uintptr_t p) {
+    uintptr_t objs = 0;
+    uint32_t mx = 0, nm = 0, mc = 0, nc = 0;
+    if (!rd(p + 0x10, objs) || !ptrOk(objs)) return false;
+    if (!rd(p + 0x20, mx) || !rd(p + 0x24, nm)) return false;
+    if (!rd(p + 0x28, mc) || !rd(p + 0x2C, nc)) return false;
+    if (nm < 800 || mx < nm || nc < 1 || nc > 0x40 || mc < nc) return false;
+    uintptr_t c0 = 0;
+    if (!rd(objs, c0) || !ptrOk(c0)) return false;
+    int good = 0;
+    for (int i = 0; i < 32; i++) {
+        uintptr_t o = 0; Obj t;
+        if (rd(c0 + (uintptr_t)i * g_stride, o) && o && readObj(o, t)) good++;
+    }
+    if (good < 24) return false;
+    g_uarr = p; g_objs = objs; g_maxEl = mx; g_numEl = nm; g_numCh = nc;
+    return true;
+}
+
+static bool findArray(void) {
+    uint64_t st[2] = {0x18, 0x10};
+    for (int k = 0; k < 2; k++) {
+        g_stride = st[k];
+        for (auto& sg : g_segs)
+            for (uintptr_t p = sg.first; p + 0x40 < sg.second; p += 8)
+                if (probeArray(p)) return true;
+    }
+    return false;
+}
+
+static bool objAt(uint32_t i, Obj& o) {
+    uint32_t ci = i >> 16, ii = i & 0xFFFF;
+    if (!g_objs || ci >= g_numCh) return false;
+    uintptr_t c = 0;
+    if (!rd(g_objs + (uintptr_t)ci * 8, c) || !c) return false;
+    uintptr_t a = 0;
+    if (!rd(c + (uintptr_t)ii * g_stride, a) || !a) return false;
+    return readObj(a, o);
+}
+
+// ---------------------------------------------------------------- 成员
+static void dumpMembers(uintptr_t cls) {
+    uintptr_t ch = 0;
+    if (!rd(cls + 0x38, ch)) return;
+    int guard = 0;
+    while (ch && guard++ < 3000) {
+        uintptr_t nx = 0; rd(ch + 0x28, nx);
+        Obj f;
+        if (!readObj(ch, f)) break;
+        clsName(f);
+        if (f.cname.find("Function") != std::string::npos)
+            L(@"    UFUNCTION %s", f.name.c_str());
+        else if (f.cname.find("Property") != std::string::npos)
+            L(@"    UPROPERTY %s %s", f.cname.c_str(), f.name.c_str());
+        ch = nx;
+    }
+}
+
+// ---------------------------------------------------------------- dump
+static void doDump(void) {
+    L(@"==== UE5 iOS DUMP  base=%p  segs=%zu ====", (void*)g_base, g_segs.size());
+    for (auto& s : g_segs)
+        L(@"  %p - %p  (%.1f MB)", (void*)s.first, (void*)s.second,
+          (double)(s.second - s.first) / 1048576.0);
+
+    g_poolOK = (g_pool != 0) || findPool(true);
+    L(@"GNames(Blocks[]) = %p  %@", (void*)g_pool, g_poolOK ? @"OK" : @"NOT FOUND");
+    if (!g_poolOK) return;
+
+    g_objsOK = findArray();
+    if (!g_objsOK) {
+        g_objsOK = findObjectsLoose(rwRegions());
+        if (g_objsOK) L(@"GUObjectArray: vtable-verified fallback hit");
+    }
+    L(@"GUObjectArray = %p  ObjObjects=%p  Num=%u Max=%u Chunks=%u stride=0x%llx  %@",
+      (void*)g_uarr, (void*)g_objs, g_numEl, g_maxEl, g_numCh, g_stride,
+      g_objsOK ? @"OK" : @"NOT FOUND");
+    if (!g_objsOK) return;
+
+    L(@"---- OBJECTS ----");
+    Obj o;
+    for (uint32_t i = 0; i < g_numEl; i++) {
+        if (!objAt(i, o)) continue;
+        clsName(o);
+        g_objN++;
+        if (g_objN <= 20000)
+            L(@"[%06u] %p  %-42s %s", i, (void*)o.addr,
+              o.cname.c_str(), o.name.c_str());
+    }
+    L(@"objects = %d", g_objN);
+
+    L(@"---- CLASSES ----");
+    for (uint32_t i = 0; i < g_numEl; i++) {
+        if (!objAt(i, o)) continue;
+        clsName(o);
+        if (o.cname != "Class" && o.cname != "BlueprintGeneratedClass" &&
+            o.cname != "WidgetBlueprintGeneratedClass") continue;
+        g_clsN++;
+        L(@"class %s {", o.name.c_str());
+        dumpMembers(o.addr);
+        L(@"}");
+    }
+    L(@"classes = %d", g_clsN);
+
+    L(@"---- OFFSETS ----");
+    L(@"UObject  vtable 0x00 flags 0x08 idx 0x0C class 0x10 name 0x18 outer 0x20 sz 0x28");
+    L(@"UStruct  super 0x30 children 0x38 childProps 0x40 propsSize 0x48");
+    L(@"FNamePool Blocks[] = base+0x%llx (curBlock = Blocks-8, cursor = Blocks-4)", (unsigned long long)(g_pool - g_base));
+    L(@"FUObjectArray ObjObjects 0x10 ItemStride 0x%llx", g_stride);
+    L(@"DONE");
+}
+
+// ---------------------------------------------------------------- UI
+static UIWindow* keyWin(void) {
+    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
+        if ([sc isKindOfClass:UIWindowScene.class])
+            for (UIWindow* w in ((UIWindowScene*)sc).windows)
+                if (w.isKeyWindow) return w;
     return UIApplication.sharedApplication.windows.firstObject;
 }
-static UIViewController *topVC() {
-    UIViewController *v = keyWin().rootViewController;
-    while (v.presentedViewController) v = v.presentedViewController;
-    return v;
+
+static void showPanel(NSString* text) {
+    UIWindow* w = keyWin();
+    if (!w) return;
+    UIViewController* vc = [UIViewController new];
+    vc.view.backgroundColor = [UIColor blackColor];
+    vc.view.tag = 0x554544;
+
+    UITextView* tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.backgroundColor = [UIColor blackColor];
+    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    tv.font = [UIFont fontWithName:@"Menlo" size:9];
+    tv.editable = NO;
+    tv.text = text;
+    [vc.view addSubview:tv];
+
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(20, 60, 160, 44);
+    b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:1];
+    [b setTitle:@"Share / Exit" forState:UIControlStateNormal];
+    [b addTarget:vc action:@selector(uploadDump) forControlEvents:UIControlEventTouchUpInside];
+    [vc.view addSubview:b];
+
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [w.rootViewController presentViewController:vc animated:YES completion:nil];
 }
 
-@interface UED : NSObject
-@property (nonatomic, strong) UIView *panel;
-@property (nonatomic, strong) UIButton *fab;
-@property (nonatomic, strong) UITextView *log;
-@property (nonatomic, strong) UITextField *fN, *fO;
-@property (nonatomic, copy) NSString *dir;
-@property (nonatomic) BOOL running;
-@property (nonatomic, strong) UILabel *status;
-@property (nonatomic, strong) UIActivityIndicatorView *spin;
-@property (nonatomic, copy) NSArray<UIButton *> *btns;
-+ (void)boot;
+@interface UIViewController (UEDump)
+- (void)uploadDump;
 @end
-
-static UED *gUI;
-
-@implementation UED
-+ (void)boot {
-    UIWindow *w = keyWin();
-    if (!w) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [UED boot]; }); return; }
-    gUI = [UED new]; [gUI build:w];
-}
-static UIButton *mkBtn(NSString *t, UIColor *c, id tg, SEL s) {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    [b setTitle:t forState:UIControlStateNormal];
-    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    b.backgroundColor = c; b.layer.cornerRadius = 12; b.layer.cornerCurve = kCACornerCurveContinuous;
-    [b addTarget:tg action:s forControlEvents:UIControlEventTouchUpInside];
-    return b;
-}
-static UITextField *mkField(NSString *ph) {
-    UITextField *f = [UITextField new];
-    f.attributedPlaceholder = [[NSAttributedString alloc] initWithString:ph attributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:1 alpha:0.4]}];
-    f.textColor = UIColor.whiteColor; f.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
-    f.layer.cornerRadius = 10; f.layer.cornerCurve = kCACornerCurveContinuous;
-    f.autocapitalizationType = UITextAutocapitalizationTypeNone; f.autocorrectionType = UITextAutocorrectionTypeNo;
-    f.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightRegular];
-    f.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 12, 1)]; f.leftViewMode = UITextFieldViewModeAlways;
-    return f;
-}
-- (void)build:(UIWindow *)w {
-    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    self.dir = [docs stringByAppendingPathComponent:@"UEDump"];
-    CGFloat W = w.bounds.size.width, H = w.bounds.size.height;
-    CGFloat pw = MIN(340, W - 24), ph = MIN(580, H - 60), pad = 16, iw = pw - 2 * pad;
-
-    UIVisualEffectView *bl = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
-    bl.frame = CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph);
-    bl.layer.cornerRadius = 24; bl.layer.cornerCurve = kCACornerCurveContinuous; bl.clipsToBounds = YES;
-    bl.hidden = YES; self.panel = bl; UIView *c = bl.contentView;
-    [c addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:w action:@selector(endEditing:)]];
-
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(pad, 16, iw, 26)];
-    t.text = @"UE Dumper"; t.textColor = UIColor.whiteColor; t.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold]; [c addSubview:t];
-    UILabel *s = [[UILabel alloc] initWithFrame:CGRectMake(pad, 43, iw, 16)];
-    s.text = @"Unreal Engine 4.23+ / 5 · arm64"; s.textColor = [UIColor colorWithWhite:1 alpha:0.55]; s.font = [UIFont systemFontOfSize:12]; [c addSubview:s];
-
-    self.status = [[UILabel alloc] initWithFrame:CGRectMake(pad + iw - 150, 18, 150, 22)];
-    self.status.text = @"Ready"; self.status.textAlignment = NSTextAlignmentRight; self.status.textColor = UIColor.systemGreenColor;
-    self.status.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]; [c addSubview:self.status];
-    self.spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    self.spin.color = UIColor.whiteColor; self.spin.hidesWhenStopped = YES; self.spin.center = CGPointMake(pad + iw - 160, 29); [c addSubview:self.spin];
-
-    self.fN = mkField(@"GNames offset (hex, blank = auto)"); self.fN.frame = CGRectMake(pad, 70, iw, 36); [c addSubview:self.fN];
-    self.fO = mkField(@"GObjects offset (hex, blank = auto)"); self.fO.frame = CGRectMake(pad, 112, iw, 36); [c addSubview:self.fO];
-
-    CGFloat bw = (iw - 10) / 2;
-    UIButton *b1 = mkBtn(@"Scan Offsets", UIColor.systemBlueColor, self, @selector(bScan));
-    UIButton *b2 = mkBtn(@"Dump All", UIColor.systemGreenColor, self, @selector(bAll));
-    UIButton *b3 = mkBtn(@"Names", UIColor.systemIndigoColor, self, @selector(bNames));
-    UIButton *b4 = mkBtn(@"Objects", UIColor.systemOrangeColor, self, @selector(bObjs));
-    UIButton *b5 = mkBtn(@"Export to Files", [UIColor colorWithWhite:1 alpha:0.18], self, @selector(bExport));
-    b1.frame = CGRectMake(pad, 158, bw, 42); b2.frame = CGRectMake(pad + bw + 10, 158, bw, 42);
-    b3.frame = CGRectMake(pad, 208, bw, 42); b4.frame = CGRectMake(pad + bw + 10, 208, bw, 42);
-    b5.frame = CGRectMake(pad, 258, iw, 42);
-    for (UIView *v in @[b1, b2, b3, b4, b5]) [c addSubview:v];
-    self.btns = @[b1, b2, b3, b4];
-
-    self.log = [[UITextView alloc] initWithFrame:CGRectMake(pad - 4, 308, iw + 8, ph - 308 - 12)];
-    self.log.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; self.log.layer.cornerRadius = 10; self.log.editable = NO;
-    self.log.textColor = UIColor.whiteColor; self.log.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
-    self.log.attributedText = [[NSAttributedString alloc] initWithString:@"Ready.\n" attributes:@{NSFontAttributeName: [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular], NSForegroundColorAttributeName: UIColor.whiteColor}];
-    [c addSubview:self.log];
-    [w addSubview:bl];
-
-    UIButton *f = [UIButton buttonWithType:UIButtonTypeSystem];
-    f.frame = CGRectMake(W - 68, 110, 50, 50); f.backgroundColor = [UIColor.systemBlueColor colorWithAlphaComponent:0.92];
-    f.layer.cornerRadius = 25; f.tintColor = UIColor.whiteColor;
-    f.layer.shadowOpacity = 0.35; f.layer.shadowRadius = 8; f.layer.shadowOffset = CGSizeMake(0, 3);
-    [f setImage:[UIImage systemImageNamed:@"scope"] forState:UIControlStateNormal];
-    [f addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-    [f addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)]];
-    [w addSubview:f]; self.fab = f;
-
-    __weak UED *ws = self;
-    gLog = ^(NSString *m) { dispatch_async(dispatch_get_main_queue(), ^{
-        UED *u = ws; if (!u) return;
-        NSMutableAttributedString *as = [[NSMutableAttributedString alloc] initWithAttributedString:u.log.attributedText];
-        [as appendAttributedString:[[NSAttributedString alloc] initWithString:[m stringByAppendingString:@"\n"] attributes:@{NSFontAttributeName: [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular], NSForegroundColorAttributeName: UIColor.whiteColor}]];
-        u.log.attributedText = as;
-        [u.log scrollRangeToVisible:NSMakeRange(as.length, 0)]; }); };
-}
-- (void)pan:(UIPanGestureRecognizer *)g {
-    UIView *v = g.view; CGPoint p = [g translationInView:v.superview];
-    v.center = CGPointMake(v.center.x + p.x, v.center.y + p.y); [g setTranslation:CGPointZero inView:v.superview];
-}
-- (void)toggle {
-    UIView *p = self.panel; [p.superview bringSubviewToFront:p]; [p.superview bringSubviewToFront:self.fab];
-    if (p.hidden) { p.alpha = 0; p.hidden = NO; [UIView animateWithDuration:0.2 animations:^{ p.alpha = 1; }]; }
-    else [UIView animateWithDuration:0.2 animations:^{ p.alpha = 0; } completion:^(BOOL d) { p.hidden = YES; }];
-}
-- (void)run:(int)mode {
-    if (self.running) { LOG(@"Busy..."); return; }
-    self.running = YES; [self.panel endEditing:YES];
-    self.status.text = @"Running... keep app open"; self.status.textColor = UIColor.systemOrangeColor; [self.spin startAnimating];
-    for (UIButton *b in self.btns) { b.enabled = NO; b.alpha = 0.4; }
-    u64 n = strtoull(self.fN.text.UTF8String, NULL, 16), o = strtoull(self.fO.text.UTF8String, NULL, 16);
-    NSString *dir = self.dir;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        doDump(mode, n, o, dir);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.running = NO; [self.spin stopAnimating];
-            self.status.text = @"DONE ✓"; self.status.textColor = UIColor.systemGreenColor;
-            for (UIButton *b in self.btns) { b.enabled = YES; b.alpha = 1; }
-            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
-        });
-    });
-}
-- (void)bScan { [self run:W_OFF]; }
-- (void)bNames { [self run:W_OFF | W_NAMES]; }
-- (void)bObjs { [self run:W_OFF | W_OBJ]; }
-- (void)bAll { [self run:W_OFF | W_NAMES | W_OBJ]; }
-- (void)bExport {
-    NSMutableArray *urls = [NSMutableArray array];
-    for (NSString *f in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:self.dir error:nil])
-        [urls addObject:[NSURL fileURLWithPath:[self.dir stringByAppendingPathComponent:f]]];
-    if (!urls.count) { LOG(@"No files yet — run a dump first."); return; }
-    UIDocumentPickerViewController *pk = [[UIDocumentPickerViewController alloc] initForExportingURLs:urls asCopy:YES];
-    [topVC() presentViewController:pk animated:YES completion:nil];
+@implementation UIViewController (UEDump)
+- (void)uploadDump {
+    NSURL* u = [NSURL fileURLWithPath:g_path];
+    UIActivityViewController* avc =
+        [[UIActivityViewController alloc] initWithActivityItems:@[u] applicationActivities:nil];
+    [self presentViewController:avc animated:YES completion:nil];
 }
 @end
 
-__attribute__((constructor)) static void ued_init(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [UED boot]; });
+
+// =============================== 结构特征定位（不依赖 "None" 字符串） ===============================
+static inline bool inImage(uintptr_t a) { return a >= g_imgLo && a < g_imgHi; }
+
+// 一个 64KB 块的前 N 个 entry 是否都像合法 FNameEntry（Len 1..96 且纯可打印 ASCII）
+static bool looksLikeNameBlock(uintptr_t blk, int cnt) {
+    uintptr_t p = blk;
+    for (int i = 0; i < cnt; i++) {
+        uint16_t raw = 0;
+        if (!rd(p, raw)) return false;
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (wide || len < 1 || len > 96) return false;
+        char buf[100];
+        if (!sr(p + 2, buf, len)) return false;
+        for (int j = 0; j < len; j++) {
+            unsigned char c = (unsigned char)buf[j];
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        uintptr_t step = 2 + (uintptr_t)len;
+        if (step & 1) step++;
+        p += step;
+    }
+    return true;
+}
+
+// 全内存找 Blocks[]：候选指针指向的块必须像 FName 表
+static bool findPoolLoose(const std::vector<Region>& rs, int minBlk, const char* tag) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 64);
+    int hits = 0;
+    for (auto& r : rs) {
+        if ((size_t)(r.e - r.s) < 0x10000) continue;
+        for (uintptr_t a = r.s; a + 8 < r.e; a += CH) {
+            size_t want = (size_t)std::min<uintptr_t>(CH + 8, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)want,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 16)
+                continue;
+            size_t n = (size_t)got;
+            for (size_t i = 0; i + 8 <= n; i += 8) {
+                uintptr_t b0 = 0;
+                memcpy(&b0, &buf[i], 8);
+                if (b0 < 0x100000000ULL || (b0 >> 48) || (b0 & 0xF)) continue;
+                if (!looksLikeNameBlock(b0, minBlk)) continue;
+                hits++;
+                uintptr_t arr = a + i;
+                uint32_t cb = 0, cc = 0;
+                rd(arr - 8, cb); rd(arr - 4, cc);
+                L(@"[%s] name-block candidate arr=%p block0=%p cb=%u cc=0x%x", tag, (void*)arr, (void*)b0, cb, cc);
+                if (hits <= 6) logHex(b0, 0, 0x30);
+                if (acceptBlocks(arr, false)) return true;
+                if (hits > 40) return false;
+            }
+        }
+    }
+    L(@"[%s] name-block candidates=%d", tag, hits);
+    return false;
+}
+
+// 全内存找 GUObjectArray：靠 vtable 必须在 image 内来验证，不需要 GNames
+static bool findObjectsLoose(const std::vector<Region>& rs) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + 64);
+    for (auto& r : rs) {
+        if ((size_t)(r.e - r.s) < 0x10000) continue;
+        for (uintptr_t a = r.s; a + 0x40 < r.e; a += CH) {
+            size_t want = (size_t)std::min<uintptr_t>(CH + 0x40, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (mach_vm_address_t)a, (vm_size_t)want,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < 0x40)
+                continue;
+            size_t n = (size_t)got;
+            for (size_t i = 0; i + 0x38 <= n; i += 8) {
+                uintptr_t objs = 0;
+                uint32_t mx = 0, nm = 0;
+                memcpy(&objs, &buf[i + 0x10], 8);
+                memcpy(&mx, &buf[i + 0x20], 4);
+                memcpy(&nm, &buf[i + 0x24], 4);
+                if (objs < 0x100000000ULL || (objs >> 48) || (objs & 7)) continue;
+                if (nm < 5000 || nm > 4000000 || mx < nm) continue;
+                uintptr_t c0 = 0;
+                if (!rd(objs, c0) || !c0) continue;
+                for (uint64_t st : {(uint64_t)0x18, (uint64_t)0x10}) {
+                    int good = 0;
+                    for (int k = 0; k < 16; k++) {
+                        uintptr_t o = 0, vt = 0, cl = 0, cvt = 0;
+                        if (!rd(c0 + (uintptr_t)k * st, o) || !o) continue;
+                        if (!rd(o, vt) || !inImage(vt)) continue;          // vtable 必须在 image 内
+                        if (!rd(o + 0x10, cl) || !cl) continue;
+                        if (!rd(cl, cvt) || !inImage(cvt)) continue;       // class 的 vtable 也必须在
+                        good++;
+                    }
+                    if (good < 12) continue;
+                    uintptr_t p2 = a + i;
+                    L(@"OBJARRAY(vtable-verified) @%p ObjObjects=%p Num=%u Max=%u stride=0x%llx good=%d/16",
+                      (void*)p2, (void*)objs, nm, mx, (unsigned long long)st, good);
+                    g_uarr = p2; g_objs = objs; g_numEl = nm;
+                    rd(p2 + 0x28, g_numCh); rd(p2 + 0x2C, g_numCh);
+                    g_maxEl = mx; g_stride = st; g_objsOK = 1;
+                    return true;
+                }
+            }
+        }
+    }
+    L(@"OBJARRAY(vtable-verified): not found");
+    return false;
+}
+
+// 诊断：__DATA 里 "None" 到底长什么样
+static void scanForNone(void) {
+    for (auto& sg : g_segs) {
+        size_t sz = (size_t)(sg.second - sg.first);
+        if (sz < 0x10000 || sz > (32u << 20)) continue;
+        std::vector<uint8_t> b(sz, 0);
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)sg.first, (vm_size_t)sz,
+                              (vm_address_t)b.data(), &got) != KERN_SUCCESS) continue;
+        int shown = 0;
+        for (size_t i = 0; i + 8 < (size_t)got && shown < 8; i++) {
+            if (b[i]=='N'&&b[i+1]=='o'&&b[i+2]=='n'&&b[i+3]=='e'&&b[i+4]==0) {
+                uintptr_t addr = sg.first + i;
+                L(@"None @%p (seg+0x%zx)", (void*)addr, i);
+                logHex(addr, 0x18, 0x18);
+                shown++;
+            }
+        }
+        L(@"scanForNone: seg %p +0x%zx shown=%d", (void*)sg.first, sz, shown);
+    }
+}
+
+
+// ============ 静态 ADRP 热点候选（从 Evolution 二进制扫出，相对 __DATA 段起始） ============
+static const uint32_t kHotPool[] = {
+    0x2a8d00, 0x2a8cc0, 0x24e000, 0x019000, 0x253d60, 0x097050, 0x097068,
+    0x049000, 0x2a8000, 0x222940, 0x2aa058, 0x01aea0, 0x222960, 0x24fb50,
+    0x019ca0, 0x012000, 0x253cd0, 0x00b000, 0x325000, 0x061000, 0x0517a0,
+    0x04d370, 0x01ade8, 0x229000, 0x21a000, 0x222000, 0x019cc0, 0x0b9000,
+    0x254038, 0x2a6000, 0x097038, 0x10e8b0, 0x050000, 0x2a3340, 0x2a1000,
+    0x0cd000, 0x21bcf8, 0x253d30, 0x040000, 0x222950,
+};
+
+// 验证 P 是不是 FNamePool：结构合理 + Blocks[0] 像 FName 表（不需要 "None"）
+static bool verifyPool(uintptr_t P) {
+    uint32_t cb = 0, cc = 0;
+    if (!rd(P + 8, cb) || !rd(P + 12, cc)) return false;
+    if (cb > 4096 || cc < 0x40 || cc > 0x10000) return false;
+    uintptr_t b0 = 0;
+    if (!rd(P + 0x10, b0) || !b0 || (b0 & 7)) return false;
+    return looksLikeNameBlock(b0, 5);
+}
+
+static bool probeHotPool(void) {
+    uintptr_t dataBase = g_base + 0x6060000;    // __DATA vmaddr - __TEXT vmaddr
+    L(@"probeHotPool: dataBase=%p (%zu 个热点)", (void*)dataBase,
+      sizeof(kHotPool) / sizeof(kHotPool[0]));
+    for (uint32_t off : kHotPool) {
+        uintptr_t a = dataBase + off;
+        for (int k = 0; k <= 24; k++) {
+            uintptr_t P = a - 0x10 - (uintptr_t)k * 8;
+            if (verifyPool(P)) {
+                uint32_t cb = 0, cc = 0;
+                rd(P + 8, cb); rd(P + 12, cc);
+                L(@"HOT-POOL HIT: pool=%p  (__DATA+0x%x, k=%d)  CurrentBlock=%u Cursor=0x%x",
+                  (void*)P, off, k, cb, cc);
+                cacheBlocks(P);
+                g_pool = P;
+                return true;
+            }
+        }
+    }
+    L(@"probeHotPool: 全部热点都不匹配");
+    return false;
+}
+
+// ---------------------------------------------------------------- seg dump
+static void dumpDataSeg(void) {
+    NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                        NSUserDomainMask, YES).firstObject;
+    NSString* out = [doc stringByAppendingPathComponent:@"ued_data.bin"];
+    FILE* f = fopen(out.UTF8String, "wb");
+    if (!f) { L(@"dumpDataSeg: cannot open"); return; }
+    NSMutableString* meta = [NSMutableString string];
+    [meta appendFormat:@"base=0x%lx\n", (unsigned long)g_base];
+    for (auto& sg : g_segs) {
+        size_t sz = (size_t)(sg.second - sg.first);
+        if (sz < 0x10000 || sz > (32u << 20)) continue;
+        std::vector<uint8_t> buf(sz, 0);
+        size_t off = 0;
+        while (off < sz) {
+            size_t chunk = std::min<size_t>(1u << 20, sz - off);
+            vm_size_t g2 = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(sg.first + off),
+                                  (vm_size_t)chunk, (vm_address_t)(buf.data() + off),
+                                  &g2) != KERN_SUCCESS) break;
+            off += chunk;
+        }
+        [meta appendFormat:@"seg 0x%lx +0x%zx (file off 0x%lx)\n",
+            (unsigned long)sg.first, sz,
+            (unsigned long)ftell(f)];
+        fwrite(buf.data(), 1, buf.size(), f);
+    }
+    fclose(f);
+    [meta writeToFile:[doc stringByAppendingPathComponent:@"ued_data.meta.txt"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    L(@"dumped __DATA segs -> %@", out);
+}
+
+// ---------------------------------------------------------------- entry
+static void runDump(void) {
+    static int tries = 0;
+    @autoreleasepool {
+        collectSegs();
+        if (!g_pool && tries < 6) {
+            bool ok = probeHotPool();                // 先用静态热点直击
+            if (!ok) ok = findPool(tries >= 1);      // 再退回扫描
+            if (!ok) {
+                // 结构特征兜底: 不依赖 "None" 字符串
+                std::vector<Region> dr;
+                for (auto& sg : g_segs) dr.push_back({sg.first, sg.second});
+                ok = findPoolLoose(dr, 4, "pool-data");
+                if (!ok) ok = findPoolLoose(rwRegions(), 4, "pool-heap");
+                if (!ok) scanForNone();
+            }
+            if (!ok) {
+                tries++;
+                L(@"FNamePool not ready, retry %d/6 in 10s", tries);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ runDump(); });
+                return;
+            }
+        }
+        if (!g_pool && tries >= 6) {
+            L(@"GNames 定位失败 %d 次 -> dump __DATA 段供离线分析", tries);
+            dumpDataSeg();
+        }
+        @try { doDump(); } @catch (NSException* e) { L(@"EXCEPTION: %@", e); }
+        if (g_fp) { fclose(g_fp); g_fp = NULL; }
+
+        UIApplication* app = UIApplication.sharedApplication;
+        if (app) app.applicationIconBadgeNumber = 21;
+
+        NSString* head = [g_out length] > 40000
+                       ? [g_out substringToIndex:40000]
+                       : g_out;
+        NSString* hdr = [NSString stringWithFormat:
+            @"objects=%d classes=%d\nGNames=%@  GObjectArray=%@\n\n%@\n\n[file]\n%@\n\n[head]\n%@",
+            g_objN, g_clsN, g_poolOK ? @"OK" : @"FAIL", g_objsOK ? @"OK" : @"FAIL",
+            g_path,
+            [NSString stringWithFormat:@"%.1f KB",
+             (double)[[NSData dataWithContentsOfFile:g_path] length] / 1024.0],
+            head];
+        showPanel(hdr);
+    }
+}
+
+__attribute__((constructor))
+static void entry(void) {
+    @autoreleasepool {
+        g_out = [NSMutableString new];
+        NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                            NSUserDomainMask, YES).firstObject;
+        g_path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
+        g_fp = fopen(g_path.UTF8String, "w");
+        L(@"dumper loaded -> %@", g_path);
+
+        UIApplication* app = UIApplication.sharedApplication;
+        if (app) app.applicationIconBadgeNumber = 42;   // 加载信号
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ runDump(); });
+    }
 }
