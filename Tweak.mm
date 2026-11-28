@@ -221,7 +221,7 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     // loaded modules
     [off appendString:@"\nModules:\n"];
     for (uint32_t i = 0; i < _dyld_image_count() && i < 400; i++) {
-        const char *nmI = _dyld_get_image_name(i); if (!nmI || !strstr(nmI, "/containers/") && !strstr(nmI, "/Bundle/")) continue;
+                const char *nmI = _dyld_get_image_name(i); if (!nmI || (!strstr(nmI, "/containers/") && !strstr(nmI, "/Bundle/"))) continue;
         [off appendFormat:@"0x%llX  %s\n", (u64)_dyld_get_image_header(i), nmI];
     }
     [off writeToFile:[dir stringByAppendingPathComponent:@"Offsets.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
