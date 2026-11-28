@@ -55,6 +55,38 @@ static void scanData(const std::function<bool(u64, const uint8_t *)> &cb) {
         }
 }
 
+static u64 imageEnd() {
+    auto *mh = (const mach_header_64 *)_dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    auto *lc = (const load_command *)(mh + 1); u64 e = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const load_command *)((const uint8_t *)lc + lc->cmdsize))
+        if (lc->cmd == LC_SEGMENT_64) { auto *s = (const segment_command_64 *)lc; if (strcmp(s->segname, "__PAGEZERO")) e = std::max<u64>(e, s->vmaddr + s->vmsize + slide); }
+    return e;
+}
+// Scan every (almost fully) resident readable region of the process. cb(addr, buf, bufLen, startCount).
+static void scanAll(const std::function<void(u64, const uint8_t *, size_t, size_t)> &cb) {
+    const size_t CH = 1 << 20, PAD = 32;
+    std::vector<uint8_t> buf(CH + PAD);
+    u64 bLo = (u64)buf.data(), bHi = bLo + buf.size();
+    vm_address_t addr = 0;
+    while (true) {
+        vm_size_t size = 0; vm_region_extended_info_data_t info; mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        u64 start = addr, sz = size; addr += size;
+        bool skip = !(info.protection & VM_PROT_READ) || sz < 0x4000 || sz > (8ULL << 30) || (start <= bLo && bLo < start + sz) || (bLo <= start && start < bHi);
+        if (!skip) {
+            u64 res = ((u64)info.pages_resident + info.pages_swapped_out) * (u64)vm_page_size;
+            if (res * 10 < sz * 9) skip = true;
+        }
+        if (!skip)
+            for (u64 off = 0; off < sz; off += CH) {
+                size_t want = (size_t)std::min<u64>(CH + PAD, sz - off);
+                if (rd(start + off, buf.data(), want)) cb(start + off, buf.data(), want, (size_t)std::min<u64>(CH, sz - off));
+            }
+        if (!addr) break;
+    }
+}
+
 // ---------- FNamePool ----------
 static std::string entryStr(const uint8_t *p, int len, bool wide) {
     if (!wide) return std::string((const char *)p, len);
@@ -227,7 +259,8 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     LOG(@"Image base: 0x%llX", gBase);
     std::string ev = findEngineVer();
     LOG(@"Engine: %s", ev.empty() ? "(no ++UE string found - may not be UE)" : ev.c_str());
-    Names N; Objects O; u64 blocksA = 0, objA = 0; int noneHits = 0, legHits = 0; size_t nCands = 0; u64 legRef = 0; bool legPtr = false;
+    Names N; Objects O; u64 blocksA = 0, objA = 0; int noneHits = 0, legHits = 0; size_t nCands = 0; u64 legRef = 0; bool legPtr = false; size_t heapB0 = 0, ptrHits = 0; NSMutableString *extra = [NSMutableString string];
+    std::vector<std::pair<u64, bool>> cands;
     static const u64 lockSz[] = {0xD0, 0x10, 0x30, 0x28};   // Blocks[] offset inside pool: iOS(pthread_rwlock 200B), small lock, Android...
     if (nOff) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) { if (!c) continue; for (u64 l : lockSz) if (N.load(c + l)) { blocksA = c + l; break; } if (blocksA) break; }
     if (nOff && !blocksA) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) if (c && N.loadLegacy(c)) { blocksA = c; legRef = gBase + nOff; legPtr = c != gBase + nOff; break; }
@@ -237,7 +270,6 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     if (!blocksA || !objA) {
         auto segs = dataSegs(); u64 tot = 0; for (auto &s : segs) tot += s.n;
         LOG(@"Scanning __DATA: %zu seg, %llu MB (can take a while)...", segs.size(), tot >> 20);
-        std::vector<std::pair<u64, bool>> cands;
         scanData([&](u64 a, const uint8_t *p) {
             if (!blocksA) {
                 u64 v = *(const u64 *)p;
@@ -269,8 +301,48 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
             return false;
         });
         nCands = cands.size();
+        if (!blocksA) {   // fallback: name pool may live on the heap -> find block 0 by content ("None","ByteProperty"), then the pointer to it
+            LOG(@"Static scan failed. Heap scan for name pool (can take a while)...");
+            std::unordered_set<u64> b0;
+            scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+                const uint8_t *q = p; size_t left = n;
+                while (left >= 24 && (q = (const uint8_t *)memmem(q, left, "None", 4))) {
+                    size_t i = q - p;
+                    if (i >= 2 && i < cap && !((a + i - 2) & 0xF) && i + 18 <= n && !memcmp(q + 6, "ByteProperty", 12)) b0.insert(a + i - 2);
+                    q++; left = n - (size_t)(q - p);
+                }
+            });
+            heapB0 = b0.size(); LOG(@"Name block-0 candidates: %zu", heapB0);
+            if (!b0.empty()) {
+                std::vector<u64> bv(b0.begin(), b0.end());
+                scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+                    if (blocksA) return;
+                    for (size_t i = 0; i + 8 <= n && i < cap; i += 8) {
+                        u64 v = *(const u64 *)(p + i);
+                        if (v < 0x100000000ULL) continue;
+                        for (u64 b : bv) if (v == b) { ptrHits++; if (N.load(a + i)) { blocksA = a + i; return; } }
+                    }
+                });
+            }
+            u64 iend = imageEnd();
+            if (blocksA && (blocksA < gBase || blocksA >= iend)) {
+                LOG(@"Name pool is on the heap; looking for the global pointer to it...");
+                std::vector<u64> pv = {blocksA - 0xD0, blocksA - 0x10, blocksA - 0x30, blocksA - 0x28};
+                [extra appendFormat:@"Name pool lives on the HEAP (Blocks[] at runtime 0x%llX), so GNames is a global pointer:\n", blocksA];
+                int found = 0;
+                scanData([&](u64 a, const uint8_t *p) {
+                    u64 v = *(const u64 *)p;
+                    for (size_t k = 0; k < pv.size(); k++) if (v == pv[k]) {
+                        static const u64 L[] = {0xD0, 0x10, 0x30, 0x28};
+                        [extra appendFormat:@"GNames global ptr      : 0x%llX  (pool = Blocks-0x%llX)\n", a - gBase, L[k]]; found++;
+                    }
+                    return found >= 8;
+                });
+                if (!found) [extra appendString:@"(no static pointer to the pool found; it may be reached some other way)\n"];
+            }
+        }
         auto good = [&](const Objects &t) {
-            if (!blocksA) return true;
+            if (!blocksA) return false;
             int ok = 0, n = 0;
             for (auto &o : t.list) {
                 if (n >= 100) break; n++;
@@ -290,9 +362,13 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     } else if (blocksA) {
         LOG(@"Name Blocks[]: +0x%llX", blocksA - gBase);
         [off appendFormat:@"FNamePool Blocks[]  : 0x%llX  (runtime 0x%llX)\nGNames (iOS, rwlock 200B = Blocks-0xD0): 0x%llX\nGNames (if Blocks-0x10)               : 0x%llX\n", blocksA - gBase, blocksA, blocksA - 0xD0 - gBase, blocksA - 0x10 - gBase];
-    } else { LOG(@"GNames not found (None hits: new %d, legacy %d)", noneHits, legHits); [off appendFormat:@"GNames: NOT FOUND (None hits: new-pool %d, legacy %d)\n", noneHits, legHits]; }
+    } else { LOG(@"GNames not found (static None hits: new %d, legacy %d; heap block0: %zu, ptr hits: %zu)", noneHits, legHits, heapB0, ptrHits); [off appendFormat:@"GNames: NOT FOUND (static None hits: new-pool %d, legacy %d; heap block-0 candidates: %zu, pointers to them: %zu)\n", noneHits, legHits, heapB0, ptrHits]; }
+    [off appendString:extra];
     if (objA) { LOG(@"GObjects: +0x%llX  (%d objs)", objA - gBase, O.num); [off appendFormat:@"GUObjectArray      : 0x%llX  (runtime 0x%llX)\nNum objects: %d\n", objA - gBase, objA, O.num]; }
-    else { LOG(@"GObjects not found (candidates: %zu)", nCands); [off appendFormat:@"GUObjectArray: NOT FOUND (candidates: %zu)\n", nCands]; }
+    else {
+        LOG(@"GObjects not verified (candidates: %zu)", nCands); [off appendFormat:@"GUObjectArray: NOT VERIFIED (candidates: %zu; accepted only when object names can be read)\n", nCands];
+        for (size_t i = 0; i < cands.size() && i < 5; i++) [off appendFormat:@"  unverified candidate: 0x%llX%s\n", cands[i].first - 0x10 - gBase, cands[i].second ? " (flat)" : ""];
+    }
     if (blocksA && !N.legacy) [off appendFormat:@"Name blocks: %zu, header len shift: %d (%@)\n", N.blocks.size(), N.shift, N.shift == 6 ? @"UE4.25+/UE5" : @"UE4.23-4.24"];
     [off appendString:@"\nUObject layout: vtable 0x0 | flags 0x8 | index 0xC | class 0x10 | name 0x18 | outer 0x20\n"];
 
