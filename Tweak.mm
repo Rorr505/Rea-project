@@ -62,14 +62,15 @@ static std::string entryStr(const uint8_t *p, int len, bool wide) {
     return s ? s.UTF8String : "?";
 }
 struct Names {
-    u64 pool = 0; int shift = 6; uint32_t curBlock = 0, cursor = 0;
+    u64 blocksA = 0; int shift = 6; uint32_t curBlock = 0, cursor = 0;
     std::vector<std::vector<uint8_t>> blocks;
-    bool load(u64 p) {
-        uint32_t cb = rv<uint32_t>(p + 8), cur = rv<uint32_t>(p + 12);
+    // ba = address of Blocks[0] inside FNameEntryAllocator; CurrentBlock/Cursor sit right before it.
+    bool load(u64 ba) {
+        uint32_t cb = rv<uint32_t>(ba - 8), cur = rv<uint32_t>(ba - 4);
         if (cb > 8000 || cur > 0x20000) return false;
         std::vector<std::vector<uint8_t>> bl;
         for (uint32_t i = 0; i <= cb; i++) {
-            u64 bp = rv<u64>(p + 0x10 + i * 8);
+            u64 bp = rv<u64>(ba + (u64)i * 8);
             if (!bp) return false;
             std::vector<uint8_t> b(0x20000);
             if (!rd(bp, b.data(), b.size())) return false;
@@ -78,7 +79,7 @@ struct Names {
         if (memcmp(bl[0].data() + 2, "None", 4)) return false;
         uint16_t h = *(uint16_t *)bl[0].data();
         if ((h >> 6) == 4) shift = 6; else if ((h >> 1) == 4) shift = 1; else return false;
-        blocks = std::move(bl); pool = p; curBlock = cb; cursor = cur;
+        blocks = std::move(bl); blocksA = ba; curBlock = cb; cursor = cur;
         return true;
     }
     std::string get(uint32_t idx) const {
@@ -110,30 +111,44 @@ struct Names {
 // ---------- GUObjectArray (chunked) ----------
 struct OA { u64 objs, pre; int32_t max, num, maxCh, numCh; };
 static bool plausibleOA(const OA &t) {
-    if (t.objs < 0x100000000ULL || t.num < 1000 || t.num > t.max || t.max > 0x2000000) return false;
-    if (t.maxCh < 1 || t.maxCh > 1024 || t.numCh < 1 || t.numCh > t.maxCh) return false;
-    if (t.max % 65536 || t.numCh != (t.num + 65535) / 65536) return false;
+    if (t.objs < 0x100000000ULL || t.objs > 0x800000000000ULL || t.num < 1000 || t.num > t.max || t.max > 0x4000000) return false;
+    if (t.maxCh < 1 || t.maxCh > 2048 || t.numCh < 1 || t.numCh > t.maxCh) return false;
+    if (t.numCh != (t.num + 65535) / 65536) return false;
     u64 ch = rv<u64>(t.objs); uint8_t tmp[24];
     return ch && rd(ch, tmp, 24);
 }
 struct Obj { u64 addr; uint32_t idx, name, num; u64 cls, outer; };
 struct Objects {
     std::vector<Obj> list; int num = 0;
-    bool load(u64 field) {   // field = &FUObjectArray.ObjObjects (= GUObjectArray + 0x10)
-        OA t; if (!rd(field, &t, 32) || !plausibleOA(t)) return false;
-        std::vector<Obj> l;
-        for (int ci = 0; ci < t.numCh; ci++) {
-            u64 ch = rv<u64>(t.objs + ci * 8ULL); if (!ch) break;
-            int cnt = std::min(65536, t.num - ci * 65536);
-            std::vector<uint8_t> items((size_t)cnt * 24);
-            if (!rd(ch, items.data(), items.size())) continue;
-            for (int j = 0; j < cnt; j++) {
-                u64 o = *(u64 *)(items.data() + j * 24); if (!o) continue;
-                uint8_t h[0x28]; if (!rd(o, h, 0x28)) continue;
-                l.push_back({o, *(uint32_t *)(h + 0xC), *(uint32_t *)(h + 0x18), *(uint32_t *)(h + 0x1C), *(u64 *)(h + 0x10), *(u64 *)(h + 0x20)});
+    void add(std::vector<Obj> &l, const uint8_t *items, int cnt) {
+        for (int j = 0; j < cnt; j++) {
+            u64 o = *(const u64 *)(items + j * 24); if (!o) continue;
+            uint8_t h[0x28]; if (!rd(o, h, 0x28)) continue;
+            l.push_back({o, *(uint32_t *)(h + 0xC), *(uint32_t *)(h + 0x18), *(uint32_t *)(h + 0x1C), *(u64 *)(h + 0x10), *(u64 *)(h + 0x20)});
+        }
+    }
+    // field = &FUObjectArray.ObjObjects (= GUObjectArray + 0x10). flat = FFixedUObjectArray (old UE4), else chunked.
+    bool load(u64 field, bool flat) {
+        std::vector<Obj> l; int n = 0;
+        if (!flat) {
+            OA t; if (!rd(field, &t, 32) || !plausibleOA(t)) return false;
+            n = t.num;
+            for (int ci = 0; ci < t.numCh; ci++) {
+                u64 ch = rv<u64>(t.objs + ci * 8ULL); if (!ch) break;
+                int cnt = std::min(65536, t.num - ci * 65536);
+                std::vector<uint8_t> items((size_t)cnt * 24);
+                if (rd(ch, items.data(), items.size())) add(l, items.data(), cnt);
+            }
+        } else {
+            u64 objs = rv<u64>(field); int mx = rv<int32_t>(field + 8); n = rv<int32_t>(field + 12);
+            if (objs < 0x100000000ULL || n < 1000 || n > mx || mx > 0x4000000) return false;
+            for (int base = 0; base < n; base += 65536) {
+                int cnt = std::min(65536, n - base);
+                std::vector<uint8_t> items((size_t)cnt * 24);
+                if (rd(objs + (u64)base * 24, items.data(), items.size())) add(l, items.data(), cnt);
             }
         }
-        list = std::move(l); num = t.num;
+        list = std::move(l); num = n;
         return !list.empty();
     }
 };
@@ -141,50 +156,100 @@ static std::string nm(const Names &N, uint32_t c, uint32_t n) {
     std::string s = N.get(c); if (n) s += "_" + std::to_string(n - 1); return s;
 }
 
+static std::string findEngineVer() {
+    auto *mh = (const mach_header_64 *)_dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    auto *lc = (const load_command *)(mh + 1);
+    const size_t CH = 4 << 20, PAD = 64;
+    std::vector<uint8_t> buf(CH + PAD);
+    for (uint32_t i = 0; i < mh->ncmds; i++, lc = (const load_command *)((const uint8_t *)lc + lc->cmdsize)) {
+        if (lc->cmd != LC_SEGMENT_64) continue;
+        auto *s = (const segment_command_64 *)lc;
+        if (!strcmp(s->segname, "__PAGEZERO") || !s->filesize) continue;
+        for (u64 off = 0; off < s->filesize; off += CH) {
+            size_t want = (size_t)std::min<u64>(CH + PAD, s->filesize - off);
+            if (!rd(s->vmaddr + slide + off, buf.data(), want)) continue;
+            const char *p = (const char *)buf.data(); size_t left = want;
+            while (left > 8 && (p = (const char *)memmem(p, left, "++UE", 4))) {
+                if (p[4] == '4' || p[4] == '5') {
+                    std::string r; for (int k = 0; k < 40 && p[k] >= 32 && p[k] < 127; k++) r += p[k];
+                    return r;
+                }
+                p += 4; left = want - (size_t)(p - (const char *)buf.data());
+            }
+        }
+    }
+    return "";
+}
+
 // ---------- main job ----------
 static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     gBase = (u64)_dyld_get_image_header(0);
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     LOG(@"Image base: 0x%llX", gBase);
-    Names N; Objects O; u64 poolA = 0, objA = 0;
-    if (nOff) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) if (c && N.load(c)) { poolA = c; break; }
-    if (oOff) for (u64 c : {gBase + oOff, rv<u64>(gBase + oOff)}) if (c && O.load(c + 0x10)) { objA = c; break; }
-    if (nOff && !poolA) LOG(@"! manual GNames offset invalid, scanning...");
+    std::string ev = findEngineVer();
+    LOG(@"Engine: %s", ev.empty() ? "(no ++UE string found - may not be UE)" : ev.c_str());
+    Names N; Objects O; u64 blocksA = 0, objA = 0; int noneHits = 0; size_t nCands = 0;
+    static const u64 lockSz[] = {0xD0, 0x10, 0x30, 0x28};   // Blocks[] offset inside pool: iOS(pthread_rwlock 200B), small lock, Android...
+    if (nOff) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) { if (!c) continue; for (u64 l : lockSz) if (N.load(c + l)) { blocksA = c + l; break; } if (blocksA) break; }
+    if (oOff) for (u64 c : {gBase + oOff, rv<u64>(gBase + oOff)}) { if (!c) continue; for (bool fl : {false, true}) if (O.load(c + 0x10, fl)) { objA = c; break; } if (objA) break; }
+    if (nOff && !blocksA) LOG(@"! manual GNames offset invalid, scanning...");
     if (oOff && !objA) LOG(@"! manual GObjects offset invalid, scanning...");
-    if (!poolA || !objA) {
-        LOG(@"Scanning __DATA (can take a while)...");
+    if (!blocksA || !objA) {
+        auto segs = dataSegs(); u64 tot = 0; for (auto &s : segs) tot += s.n;
+        LOG(@"Scanning __DATA: %zu seg, %llu MB (can take a while)...", segs.size(), tot >> 20);
+        std::vector<std::pair<u64, bool>> cands;
         scanData([&](u64 a, const uint8_t *p) {
-            if (!poolA) {
+            if (!blocksA) {
                 u64 v = *(const u64 *)p;
                 if (v > 0x100000000ULL && v < 0x800000000000ULL && !(v & 0xF)) {
                     uint8_t h[6];
                     if (rd(v, h, 6) && !memcmp(h + 2, "None", 4)) {
                         uint16_t hh = *(uint16_t *)h;
-                        if ((hh >> 6) == 4 || (hh >> 1) == 4) { Names t; if (t.load(a - 0x10)) { N = std::move(t); poolA = a - 0x10; } }
+                        if ((hh >> 6) == 4 || (hh >> 1) == 4) { noneHits++; if (N.load(a)) blocksA = a; }
                     }
                 }
             }
-            if (!objA && plausibleOA(*(const OA *)p)) { Objects t; if (t.load(a)) { O = std::move(t); objA = a - 0x10; } }
-            return poolA && objA;
+            if (!objA && cands.size() < 256) {
+                if (plausibleOA(*(const OA *)p)) cands.push_back({a, false});
+                else {
+                    u64 o = *(const u64 *)p; int32_t mx = *(const int32_t *)(p + 8), nu = *(const int32_t *)(p + 12);
+                    if (o > 0x100000000ULL && o < 0x800000000000ULL && !(o & 7) && nu >= 1000 && nu <= mx && mx <= 0x4000000) cands.push_back({a, true});
+                }
+            }
+            return false;
         });
+        nCands = cands.size();
+        auto good = [&](const Objects &t) {
+            if (!blocksA) return true;
+            int ok = 0, n = 0;
+            for (auto &o : t.list) {
+                if (n >= 100) break; n++;
+                std::string s = N.get(o.name); bool pr = !s.empty();
+                for (unsigned char ch : s) if (ch < 32 || ch > 126) { pr = false; break; }
+                if (pr) ok++;
+            }
+            return n >= 20 && ok * 10 >= n * 9;
+        };
+        if (!objA) for (auto &c : cands) { Objects t; if (t.load(c.first, c.second) && good(t)) { O = std::move(t); objA = c.first - 0x10; break; } }
     }
     NSMutableString *off = [NSMutableString string];
-    [off appendFormat:@"Image base (runtime): 0x%llX\nASLR slide: 0x%lX\n\n", gBase, (long)_dyld_get_image_vmaddr_slide(0)];
-    if (poolA) { LOG(@"GNames  : +0x%llX", poolA - gBase); [off appendFormat:@"GNames (FNamePool)  : 0x%llX  (runtime 0x%llX)\n", poolA - gBase, poolA]; }
-    else { LOG(@"GNames not found"); [off appendString:@"GNames: NOT FOUND\n"]; }
+    [off appendFormat:@"Image base (runtime): 0x%llX\nASLR slide: 0x%lX\nEngine: %s\n\n", gBase, (long)_dyld_get_image_vmaddr_slide(0), ev.empty() ? "(no ++UE string found)" : ev.c_str()];
+    if (blocksA) {
+        LOG(@"Name Blocks[]: +0x%llX", blocksA - gBase);
+        [off appendFormat:@"FNamePool Blocks[]  : 0x%llX  (runtime 0x%llX)\nGNames (iOS, rwlock 200B = Blocks-0xD0): 0x%llX\nGNames (if Blocks-0x10)               : 0x%llX\n", blocksA - gBase, blocksA, blocksA - 0xD0 - gBase, blocksA - 0x10 - gBase];
+    } else { LOG(@"GNames not found (None-ptr hits: %d)", noneHits); [off appendFormat:@"GNames: NOT FOUND (pointers to 'None' entry: %d)\n", noneHits]; }
     if (objA) { LOG(@"GObjects: +0x%llX  (%d objs)", objA - gBase, O.num); [off appendFormat:@"GUObjectArray      : 0x%llX  (runtime 0x%llX)\nNum objects: %d\n", objA - gBase, objA, O.num]; }
-    else { LOG(@"GObjects not found"); [off appendString:@"GUObjectArray: NOT FOUND\n"]; }
-    if (poolA) [off appendFormat:@"Name blocks: %zu, header len shift: %d (%@)\n", N.blocks.size(), N.shift, N.shift == 6 ? @"UE4.25+/UE5" : @"UE4.23-4.24"];
+    else { LOG(@"GObjects not found (candidates: %zu)", nCands); [off appendFormat:@"GUObjectArray: NOT FOUND (candidates: %zu)\n", nCands]; }
+    if (blocksA) [off appendFormat:@"Name blocks: %zu, header len shift: %d (%@)\n", N.blocks.size(), N.shift, N.shift == 6 ? @"UE4.25+/UE5" : @"UE4.23-4.24"];
     [off appendString:@"\nUObject layout: vtable 0x0 | flags 0x8 | index 0xC | class 0x10 | name 0x18 | outer 0x20\n"];
 
-    if (poolA && objA) {
+    if (blocksA && objA) {
         std::unordered_map<u64, size_t> idx; for (size_t i = 0; i < O.list.size(); i++) idx[O.list[i].addr] = i;
-        // GWorld candidates
         std::unordered_set<u64> worlds;
         for (auto &o : O.list) {
             auto it = idx.find(o.cls); if (it == idx.end()) continue;
-            auto &c = O.list[it->second];
-            if (N.get(c.name) == "World" && N.get(o.name).rfind("Default__", 0) != 0) worlds.insert(o.addr);
+            if (N.get(O.list[it->second].name) == "World" && N.get(o.name).rfind("Default__", 0) != 0) worlds.insert(o.addr);
         }
         std::vector<u64> hits;
         if (!worlds.empty() && (mode & W_OFF)) {
@@ -204,7 +269,7 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
                 std::string path = nm(N, o.name, o.num); u64 ou = o.outer;
                 for (int d = 0; ou && d < 12; d++) {
                     auto it = idx.find(ou); if (it == idx.end()) break;
-                    path = nm(N, O.list[it->second].name, O.list[it->second].num) + (d == 0 && path.size() && ou ? "." : ".") + path;
+                    path = nm(N, O.list[it->second].name, O.list[it->second].num) + "." + path;
                     ou = O.list[it->second].outer;
                 }
                 fprintf(f, "[%07u] %s %s  0x%llX +0x%llX\n", o.idx, cn.c_str(), path.c_str(), o.addr, o.addr - gBase);
@@ -212,16 +277,16 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
             fclose(f);
         }
     }
-    if ((mode & W_NAMES) && poolA) {
+    if ((mode & W_NAMES) && blocksA) {
         LOG(@"Writing Names.txt...");
         FILE *f = fopen([dir stringByAppendingPathComponent:@"Names.txt"].UTF8String, "w");
         size_t n = N.each([&](uint32_t i, const std::string &s) { fprintf(f, "[%07X] %s\n", i, s.c_str()); });
         fclose(f); LOG(@"%zu names", n);
     }
-    // loaded modules
     [off appendString:@"\nModules:\n"];
     for (uint32_t i = 0; i < _dyld_image_count() && i < 400; i++) {
-                const char *nmI = _dyld_get_image_name(i); if (!nmI || (!strstr(nmI, "/containers/") && !strstr(nmI, "/Bundle/"))) continue;
+        const char *nmI = _dyld_get_image_name(i);
+        if (!nmI || (!strstr(nmI, "/containers/") && !strstr(nmI, "/Bundle/"))) continue;
         [off appendFormat:@"0x%llX  %s\n", (u64)_dyld_get_image_header(i), nmI];
     }
     [off writeToFile:[dir stringByAppendingPathComponent:@"Offsets.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
