@@ -146,34 +146,111 @@ static bool isNoneEntry(uintptr_t b0) {
     return sr(b0 + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
 }
 
-static bool findPool(void) {
+// 校验: p 是 Blocks[] 数组地址 (前面 8 字节是 CurrentBlock / CurrentByteCursor)
+static bool acceptBlocks(uintptr_t p, bool verbose) {
+    uint32_t cb = 0, cc = 0;
+    if (!rd(p - 8, cb) || !rd(p - 4, cc)) return false;
+    if (verbose) L(@"  ref @%p  CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
+    if (cb > 8192 || cc == 0 || cc > 0x20000) return false;
+    for (uint32_t i = 0; i <= cb; i++) {
+        uintptr_t bi = 0;
+        if (!rd(p + (uintptr_t)i * 8, bi) || !bi) return false;
+    }
+    uintptr_t nx = 1;
+    if (!rd(p + (uintptr_t)(cb + 1) * 8, nx) || nx != 0) return false;
+    cacheBlocks(p);
+    if (fname(0) != "None") return false;
+    g_pool = p;
+    L(@"FNamePool: Blocks=%p CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
+    return true;
+}
+
+struct Region { uintptr_t s, e; };
+
+static std::vector<Region> rwRegions(void) {
+    std::vector<Region> v;
+    vm_address_t a = 0;
+    for (;;) {
+        vm_size_t sz = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)
+            && a >= 0x100000000ULL && sz)
+            v.push_back({(uintptr_t)a, (uintptr_t)a + (uintptr_t)sz});
+        a += sz;
+        if (!a) break;
+    }
+    return v;
+}
+
+static void scanMem(const std::vector<Region>& rs, const void* pat, size_t n,
+                    size_t align, std::vector<uintptr_t>& out, size_t maxHits) {
+    const size_t CH = 1u << 20;
+    std::vector<uint8_t> buf(CH + n);
+    for (auto& r : rs) {
+        for (uintptr_t a = r.s; a < r.e && out.size() < maxHits; a += CH) {
+            size_t len = (size_t)std::min<uintptr_t>(CH + n, r.e - a);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)len,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS || got < n)
+                continue;
+            size_t lim = std::min<size_t>(CH, (size_t)got - n + 1);
+            const uint8_t* base = buf.data();
+            size_t i = 0;
+            while (i < lim) {
+                const uint8_t* h = (const uint8_t*)memmem(base + i, lim + n - 1 - i, pat, n);
+                if (!h) break;
+                size_t off = (size_t)(h - base);
+                if (off >= lim) break;
+                if (((a + off) % align) == 0) out.push_back(a + off);
+                i = off + 1;
+            }
+        }
+    }
+}
+
+// 兜底: 全进程可写内存里找 "None"+"ByteProperty" 的第一个 block, 再找谁指向它
+static bool findPoolHeap(void) {
+    std::vector<Region> rs = rwRegions();
+    L(@"heap scan: %zu RW regions", rs.size());
+    std::vector<uintptr_t> hits;
+    scanMem(rs, "ByteProperty", 12, 1, hits, 64);
+    std::vector<uintptr_t> blocks0;
+    for (uintptr_t h : hits) {
+        uintptr_t b0 = h - 8;
+        if (!isNoneEntry(b0)) continue;
+        uint16_t raw = 0; FNameHdr hd;
+        if (!rd(b0 + 6, raw)) continue;
+        memcpy(&hd, &raw, 2);
+        if (hd.bIsWide || hd.Len != 12) continue;
+        blocks0.push_back(b0);
+        L(@"  block0 candidate %p (align16=%d)", (void*)b0, (int)((b0 & 15) == 0));
+    }
+    L(@"heap scan: 'ByteProperty' hits=%zu, block0 candidates=%zu", hits.size(), blocks0.size());
+    for (uintptr_t b0 : blocks0) {
+        std::vector<uintptr_t> refs;
+        scanMem(rs, &b0, 8, 8, refs, 32);
+        for (uintptr_t p : refs)
+            if (acceptBlocks(p, true)) return true;
+    }
+    return false;
+}
+
+static bool findPool(bool heap) {
     int cand = 0;
     for (auto& sg : g_segs) {
         for (uintptr_t p = sg.first + 8; p + 16 < sg.second; p += 8) {
             uintptr_t b0 = 0;
             if (!rd(p, b0) || !isNoneEntry(b0)) continue;
             cand++;
-            uint32_t cb = 0, cc = 0;
-            if (!rd(p - 8, cb) || !rd(p - 4, cc)) continue;
-            if (cb > 8192 || cc == 0 || cc > 0x20000) continue;
-            // Blocks[0..cb] 必须全部非空, Blocks[cb+1] 必须为空
-            bool ok = true;
-            for (uint32_t i = 0; i <= cb && ok; i++) {
-                uintptr_t bi = 0;
-                if (!rd(p + (uintptr_t)i * 8, bi) || !ptrOk(bi)) ok = false;
-            }
-            uintptr_t nx = 1;
-            if (ok && (!rd(p + (uintptr_t)(cb + 1) * 8, nx) || nx != 0)) ok = false;
-            if (!ok) continue;
-            cacheBlocks(p);
-            if (fname(0) != "None") continue;
-            g_pool = p;                       // 注意: 这里是 Blocks[] 数组的地址
-            L(@"FNamePool: Blocks=%p CurrentBlock=%u Cursor=0x%x ",
-              (void*)p, cb, cc);
-            return true;
+            if (acceptBlocks(p, false)) return true;
         }
     }
-    L(@"findPool: 'None' pointer candidates=%d, none passed validation", cand);
+    L(@"findPool: data-seg 'None' pointer candidates=%d", cand);
+    if (heap) return findPoolHeap();
     return false;
 }
 
@@ -268,7 +345,7 @@ static void doDump(void) {
         L(@"  %p - %p  (%.1f MB)", (void*)s.first, (void*)s.second,
           (double)(s.second - s.first) / 1048576.0);
 
-    g_poolOK = findPool();
+    g_poolOK = (g_pool != 0) || findPool(true);
     L(@"GNames(Blocks[]) = %p  %@", (void*)g_pool, g_poolOK ? @"OK" : @"NOT FOUND");
     if (!g_poolOK) return;
 
@@ -364,8 +441,19 @@ static void showPanel(NSString* text) {
 
 // ---------------------------------------------------------------- entry
 static void runDump(void) {
+    static int tries = 0;
     @autoreleasepool {
         collectSegs();
+        if (!g_pool && tries < 8) {
+            bool ok = findPool(tries >= 2);          // 前两次只扫数据段, 之后才扫堆
+            if (!ok) {
+                tries++;
+                L(@"FNamePool not ready, retry %d/8 in 8s", tries);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ runDump(); });
+                return;
+            }
+        }
         @try { doDump(); } @catch (NSException* e) { L(@"EXCEPTION: %@", e); }
         if (g_fp) { fclose(g_fp); g_fp = NULL; }
 
