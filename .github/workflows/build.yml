@@ -1,27 +1,50 @@
-name: Build dylib
+name: Build dumper.dylib
+
 on:
   push:
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
   build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
+    runs-on: macos-14
 
-      - name: Compile OffsetDumper.dylib
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show SDK
+        run: |
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile dumper.dylib (arm64, iPhoneOS SDK)
         run: |
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          mkdir -p build
-          xcrun clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
-            -dynamiclib -fobjc-arc -std=c++17 -O2 \
-            -framework Foundation -framework UIKit \
-            -install_name @executable_path/Frameworks/OffsetDumper.dylib \
-            Dumper.mm Entry.mm -o build/OffsetDumper.dylib
-          codesign -f -s - build/OffsetDumper.dylib
-          file build/OffsetDumper.dylib
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 \
+            -std=c++17 \
+            -O2 \
+            -fobjc-arc \
+            -fvisibility=hidden \
+            -dynamiclib \
+            -install_name @rpath/dumper.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            dumper.mm \
+            -o dumper.dylib
 
-      - uses: actions/upload-artifact@v4
+      - name: Ad-hoc sign
+        run: |
+          codesign -f -s - dumper.dylib
+          file dumper.dylib
+          otool -L dumper.dylib
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: OffsetDumper
-          path: build/OffsetDumper.dylib
+          name: dumper-dylib
+          path: dumper.dylib
+          if-no-files-found: error
