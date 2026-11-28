@@ -105,11 +105,11 @@ static void collectSegs(void) {
 // ---------------------------------------------------------------- FName
 struct FNameHdr { uint16_t bIsWide : 1, ProbeHash : 5, Len : 10; };
 
-static void cacheBlocks(uintptr_t pool) {
+static void cacheBlocks(uintptr_t blocksAddr) {
     memset(g_blocks, 0, sizeof g_blocks);
     for (int i = 0; i < 8192; i++) {
         uintptr_t b = 0;
-        if (!rd(pool + 0x10 + (uintptr_t)i * 8, b)) break;
+        if (!rd(blocksAddr + (uintptr_t)i * 8, b)) break;
         if (!b) break;
         g_blocks[i] = b;
     }
@@ -135,27 +135,45 @@ static std::string fname(uint32_t id) {
     return std::string(c, h.Len);
 }
 
+// FNameEntryAllocator = { FRWLock Lock(大小随平台变化); u32 CurrentBlock; u32 CurrentByteCursor; u8* Blocks[8192]; }
+// 不假设 Lock 的大小: 直接找 Blocks[0] (指向 "None" 条目), 再看它前面 8 字节的 CurrentBlock/Cursor.
+static bool isNoneEntry(uintptr_t b0) {
+    uint16_t raw = 0;
+    if (!ptrOk(b0) || !rd(b0, raw)) return false;
+    FNameHdr h; memcpy(&h, &raw, 2);
+    if (h.bIsWide || h.Len != 4) return false;
+    char nm[4] = {0};
+    return sr(b0 + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
+}
+
 static bool findPool(void) {
+    int cand = 0;
     for (auto& sg : g_segs) {
-        for (uintptr_t p = sg.first; p + 0x10010 < sg.second; p += 8) {
-            uint32_t cb = 0, cc = 0;
-            if (!rd(p + 8, cb) || !rd(p + 12, cc)) continue;
-            if (cb > 8192 || cc < 0x1000 || cc > 0x10000) continue;
+        for (uintptr_t p = sg.first + 8; p + 16 < sg.second; p += 8) {
             uintptr_t b0 = 0;
-            if (!rd(p + 16, b0) || !ptrOk(b0)) continue;
-            uint16_t raw = 0;
-            if (!rd(b0, raw)) continue;
-            FNameHdr h; memcpy(&h, &raw, 2);
-            if (h.bIsWide || h.Len != 4) continue;
-            char nm[5] = {0};
-            if (!sr(b0 + 2, nm, 4)) continue;
-            if (memcmp(nm, "None", 4) != 0) continue;
+            if (!rd(p, b0) || !isNoneEntry(b0)) continue;
+            cand++;
+            uint32_t cb = 0, cc = 0;
+            if (!rd(p - 8, cb) || !rd(p - 4, cc)) continue;
+            if (cb > 8192 || cc == 0 || cc > 0x20000) continue;
+            // Blocks[0..cb] 必须全部非空, Blocks[cb+1] 必须为空
+            bool ok = true;
+            for (uint32_t i = 0; i <= cb && ok; i++) {
+                uintptr_t bi = 0;
+                if (!rd(p + (uintptr_t)i * 8, bi) || !ptrOk(bi)) ok = false;
+            }
+            uintptr_t nx = 1;
+            if (ok && (!rd(p + (uintptr_t)(cb + 1) * 8, nx) || nx != 0)) ok = false;
+            if (!ok) continue;
             cacheBlocks(p);
-            if (fname(1).empty()) continue;
-            g_pool = p;
+            if (fname(0) != "None") continue;
+            g_pool = p;                       // 注意: 这里是 Blocks[] 数组的地址
+            L(@"FNamePool: Blocks=%p CurrentBlock=%u Cursor=0x%x ",
+              (void*)p, cb, cc);
             return true;
         }
     }
+    L(@"findPool: 'None' pointer candidates=%d, none passed validation", cand);
     return false;
 }
 
@@ -251,7 +269,7 @@ static void doDump(void) {
           (double)(s.second - s.first) / 1048576.0);
 
     g_poolOK = findPool();
-    L(@"GNames(FNamePool) = %p  %@", (void*)g_pool, g_poolOK ? @"OK" : @"NOT FOUND");
+    L(@"GNames(Blocks[]) = %p  %@", (void*)g_pool, g_poolOK ? @"OK" : @"NOT FOUND");
     if (!g_poolOK) return;
 
     g_objsOK = findArray();
@@ -288,7 +306,7 @@ static void doDump(void) {
     L(@"---- OFFSETS ----");
     L(@"UObject  vtable 0x00 flags 0x08 idx 0x0C class 0x10 name 0x18 outer 0x20 sz 0x28");
     L(@"UStruct  super 0x30 children 0x38 childProps 0x40 propsSize 0x48");
-    L(@"FNamePool lock 0x00 curBlock 0x08 curCursor 0x0C blocks 0x10");
+    L(@"FNamePool Blocks[] = base+0x%llx (curBlock = Blocks-8, cursor = Blocks-4)", (unsigned long long)(g_pool - g_base));
     L(@"FUObjectArray ObjObjects 0x10 ItemStride 0x%llx", g_stride);
     L(@"DONE");
 }
