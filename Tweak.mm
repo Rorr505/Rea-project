@@ -290,6 +290,13 @@ static std::string findEngineVer() {
     return "";
 }
 
+static NSString *hexs(u64 a, size_t n) {
+    std::vector<uint8_t> b(n); if (!rd(a, b.data(), n)) return @"(unreadable)";
+    NSMutableString *h = [NSMutableString string];
+    for (size_t i = 0; i < n; i++) [h appendFormat:@"%02X%@", b[i], (i % 8 == 7) ? @"  " : @" "];
+    return h;
+}
+
 // ---------- main job ----------
 static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     gBase = (u64)_dyld_get_image_header(0);
@@ -346,10 +353,8 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
                 const uint8_t *q = p; size_t left = n;
                 while (left >= 32 && (q = (const uint8_t *)memmem(q, left, "ByteProperty", 12))) {
                     size_t i = q - p;
-                    if (i < cap && i + 26 <= n && !memcmp(q + 14, "IntProperty", 11)) {
-                        if (raw.size() < 16) raw.push_back(a + i);
-                        if (i >= 8 && !memcmp(q - 6, "None", 4)) b0.insert(a + i - 8);
-                    }
+                    if (i < cap && i + 26 <= n && !memcmp(q + 14, "IntProperty", 11)) { if (raw.size() < 16) raw.push_back(a + i); }
+                    if (i < cap && i >= 8 && !memcmp(q - 6, "None", 4)) b0.insert(a + i - 8);
                     q++; left = n - (size_t)(q - p);
                 }
             });
@@ -448,6 +453,45 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
                 });
                 if (blocksA) { LOG(@"GNames derived: Blocks[] at +0x%llX", blocksA - gBase); [extra appendString:@"GNames found by validating names of live UObjects (name pool has no standard 'None' signature in this build)\n"]; }
             } else LOG(@"Not enough block-0 names among objects to derive GNames");
+        }
+    }
+    if (!blocksA || !objA) {
+        LOG(@"Collecting diagnostics...");
+        [extra appendString:@"\n=== DIAG objects ===\n"];
+        for (size_t ci = 0; ci < cands.size() && ci < 6; ci++) {
+            u64 f = cands[ci].first; bool fl = cands[ci].second;
+            [extra appendFormat:@"cand field +0x%llX flat=%d\n  raw@field-0x10: %@\n  raw@field+0x10: %@\n", f - gBase, fl, hexs(f - 0x10, 32), hexs(f + 0x10, 32)];
+            for (int mode2 = 0; mode2 < 3; mode2++) {
+                u64 ff = mode2 == 2 ? f - 8 : f; bool flat2 = mode2 == 1 ? true : (mode2 == 2 ? false : fl);
+                Objects t; bool ok = t.load(ff, flat2);
+                [extra appendFormat:@"  try field=+0x%llX flat=%d -> load=%d items=%zu\n", ff - gBase, flat2, ok, t.list.size()];
+                if (ok) for (size_t k = 0; k < t.list.size() && k < 3; k++) {
+                    auto &o = t.list[k];
+                    [extra appendFormat:@"    obj %@ cls=0x%llX name=0x%X outer=0x%llX | cls->cls=0x%llX\n", hexs(o.addr, 0x28), o.cls, o.name, o.outer, rv<u64>(o.cls + 0x10)];
+                }
+                if (ok) break;
+            }
+        }
+        if (!blocksA) {
+            [extra appendString:@"\n=== DIAG name strings in heap ===\n"];
+            struct Nd { const char *s; size_t n; int cnt; std::vector<u64> at; };
+            static const char w16b[] = {'B',0,'y',0,'t',0,'e',0,'P',0,'r',0,'o',0,'p',0,'e',0,'r',0,'t',0,'y',0};
+            std::vector<Nd> nd = { {"ByteProperty", 12, 0, {}}, {w16b, 24, 0, {}}, {"/Script/CoreUObject", 19, 0, {}}, {"BoolProperty", 12, 0, {}} };
+            scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+                for (auto &d : nd) {
+                    const uint8_t *q = p; size_t left = n;
+                    while (left >= d.n && (q = (const uint8_t *)memmem(q, left, d.s, d.n))) {
+                        size_t i = q - p; if (i >= cap) break;
+                        d.cnt++; if (d.at.size() < 3) d.at.push_back(a + i);
+                        q++; left = n - (size_t)(q - p);
+                    }
+                }
+            });
+            const char *lbl[] = {"ByteProperty(ascii)", "ByteProperty(utf16)", "/Script/CoreUObject", "BoolProperty"};
+            for (size_t k = 0; k < nd.size(); k++) {
+                [extra appendFormat:@"%s: %d hits\n", lbl[k], nd[k].cnt];
+                for (u64 h : nd[k].at) [extra appendFormat:@"  @0x%llX: %@\n", h, hexs(h - 16, 64)];
+            }
         }
     }
     NSMutableString *off = [NSMutableString string];
