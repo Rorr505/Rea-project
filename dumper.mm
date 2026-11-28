@@ -166,12 +166,41 @@ static void logHex(uintptr_t a, size_t before, size_t after);   // fwd decl
 
 static bool isNoneEntry(uintptr_t b0, uintptr_t ho) {
     if (!b0) return false;
-    char nm[8] = {0};
-    // 不依赖位域解析: 直接看 header 后面是不是 "None"
-    if (sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0) return true;
-    // 兼容 header 只有 1 字节 / 没有 header 的变体
-    if (sr(b0 + ho, nm, 4) && memcmp(nm, "None", 4) == 0) return true;
-    return false;
+    char nm[5] = {0};
+    // 优先: header + "None"（排除 "LSE_None" 这种字符串表）
+    uint16_t raw = 0;
+    if (rd(b0 + ho, raw)) {
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (!wide && len == 4 && sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0)
+            return true;
+    }
+    // 回退: 只要 "None" 出现在 header 之后，交给 validateBlock0 判定
+    memset(nm, 0, sizeof nm);
+    return sr(b0 + ho + 2, nm, 4) && memcmp(nm, "None", 4) == 0;
+}
+
+// 强验证: block0 里连续 10 个 entry 都必须是合法 ASCII FName，第 0 个必须是 "None"
+static bool validateBlock0(uintptr_t b0, uintptr_t ho) {
+    uintptr_t p = b0;
+    for (int i = 0; i < 10; i++) {
+        uint16_t raw = 0;
+        if (!rd(p + ho, raw)) return false;
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (wide || len < 1 || len > 96) return false;
+        char buf[100];
+        if (!sr(p + ho + 2, buf, len)) return false;
+        for (int j = 0; j < len; j++) {
+            unsigned char c = (unsigned char)buf[j];
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        if (i == 0 && (len != 4 || memcmp(buf, "None", 4) != 0)) return false;
+        uintptr_t step = (uintptr_t)ho + 2 + (uintptr_t)len;
+        if (step & 1) step++;
+        p += step;
+    }
+    return true;
 }
 
 // 校验: p 是 Blocks[] 数组地址 (前面 8 字节是 CurrentBlock / CurrentByteCursor)
@@ -186,11 +215,14 @@ static bool acceptBlocks(uintptr_t p, bool verbose) {
     if (cb >= 1 && (!rd(p + 8, b1) || !ptrOk(b1))) return false;
     cacheBlocks(p);
     if (fname(0) != "None") {
-        // header 布局可能是这个 build 的变体 -> 打印现场，仍接受候选
-        L(@"acceptBlocks: candidate @%p cb=%u cc=0x%x, but fname(0)!=None, dump block0:", (void*)p, cb, cc);
-        logHex(b0, 0, 0x40);
-        g_pool = p;
-        return true;
+        // 名字池布局可能不同 -> 用连续 entry 结构再判一次，不通过就继续找下一个
+        if (!validateBlock0(b0, g_hdrOff)) {
+            static int rej = 0;
+            if (rej++ < 20)
+                L(@"reject candidate @%p cb=%u cc=0x%x (block0 不是合法 FName 表)", (void*)p, cb, cc);
+            return false;
+        }
+        L(@"acceptBlocks: header 变体 @%p cb=%u cc=0x%x (validateBlock0 通过)", (void*)p, cb, cc);
     }
     g_pool = p;
     L(@"FNamePool: Blocks=%p CurrentBlock=%u Cursor=0x%x", (void*)p, cb, cc);
@@ -483,11 +515,23 @@ static bool findPool(bool heap) {
     for (uintptr_t ho : {(uintptr_t)0, (uintptr_t)4}) {
         g_hdrOff = ho;
         for (auto& sg : g_segs) {
-            for (uintptr_t p = sg.first + 8; p + 16 < sg.second; p += 8) {
+            size_t sz = (size_t)(sg.second - sg.first);
+            if (sz < 24 || sz > (64u << 20)) continue;
+            std::vector<uint8_t> buf(sz);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)sg.first, (vm_size_t)sz,
+                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS)
+                continue;
+            size_t n = (size_t)got;
+            size_t hits = 0;
+            for (size_t i = 8; i + 8 <= n; i += 8) {
                 uintptr_t b0 = 0;
-                if (!rd(p, b0) || !isNoneEntry(b0, ho)) continue;
-                cand++;
-                if (acceptBlocks(p, false)) return true;
+                memcpy(&b0, &buf[i], 8);
+                if (b0 < 0x100000000ULL || (b0 >> 48) || (b0 & 7)) continue;  // 不是合法指针
+                if (!isNoneEntry(b0, ho)) continue;
+                cand++; hits++;
+                if (acceptBlocks(sg.first + i, false)) return true;
+                if (hits > 4000) break;   // 防止病态段拖死
             }
         }
     }
