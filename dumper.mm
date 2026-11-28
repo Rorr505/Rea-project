@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdarg>
+#include <cstdio>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -514,24 +515,32 @@ static bool findPool(bool heap) {
     int cand = 0;
     for (uintptr_t ho : {(uintptr_t)0, (uintptr_t)4}) {
         g_hdrOff = ho;
+        const size_t CH = 1u << 20;          // 1MB 分块: 单次读 3MB+ 会 KERN_FAILURE
         for (auto& sg : g_segs) {
             size_t sz = (size_t)(sg.second - sg.first);
-            if (sz < 24 || sz > (64u << 20)) continue;
-            std::vector<uint8_t> buf(sz);
-            vm_size_t got = 0;
-            if (vm_read_overwrite(mach_task_self(), (vm_address_t)sg.first, (vm_size_t)sz,
-                                  (vm_address_t)buf.data(), &got) != KERN_SUCCESS)
-                continue;
-            size_t n = (size_t)got;
-            size_t hits = 0;
-            for (size_t i = 8; i + 8 <= n; i += 8) {
-                uintptr_t b0 = 0;
-                memcpy(&b0, &buf[i], 8);
-                if (b0 < 0x100000000ULL || (b0 >> 48) || (b0 & 7)) continue;  // 不是合法指针
-                if (!isNoneEntry(b0, ho)) continue;
-                cand++; hits++;
-                if (acceptBlocks(sg.first + i, false)) return true;
-                if (hits > 4000) break;   // 防止病态段拖死
+            if (sz < 24) continue;
+            std::vector<uint8_t> buf(CH + 64);
+            for (uintptr_t a = sg.first; a + 8 < sg.second; a += CH) {
+                size_t want = (size_t)std::min<uintptr_t>(CH + 8, sg.second - a);
+                vm_size_t got = 0;
+                kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                                     (vm_size_t)want,
+                                                     (vm_address_t)buf.data(), &got);
+                if (kr != KERN_SUCCESS || got < 16) {
+                    static int logged = 0;
+                    if (logged++ < 4)
+                        L(@"  scan chunk FAIL @%p kr=%d got=%zu", (void*)a, (int)kr, (size_t)got);
+                    continue;
+                }
+                size_t n = (size_t)got;
+                for (size_t i = 8; i + 8 <= n; i += 8) {
+                    uintptr_t b0 = 0;
+                    memcpy(&b0, &buf[i], 8);
+                    if (b0 < 0x100000000ULL || (b0 >> 48) || (b0 & 7)) continue;
+                    if (!isNoneEntry(b0, ho)) continue;
+                    cand++;
+                    if (acceptBlocks(a + i, false)) return true;
+                }
             }
         }
     }
@@ -731,20 +740,57 @@ static void showPanel(NSString* text) {
 }
 @end
 
+// ---------------------------------------------------------------- seg dump
+static void dumpDataSeg(void) {
+    NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                        NSUserDomainMask, YES).firstObject;
+    NSString* out = [doc stringByAppendingPathComponent:@"ued_data.bin"];
+    FILE* f = fopen(out.UTF8String, "wb");
+    if (!f) { L(@"dumpDataSeg: cannot open"); return; }
+    NSMutableString* meta = [NSMutableString string];
+    [meta appendFormat:@"base=0x%lx\n", (unsigned long)g_base];
+    for (auto& sg : g_segs) {
+        size_t sz = (size_t)(sg.second - sg.first);
+        if (sz < 0x10000 || sz > (32u << 20)) continue;
+        std::vector<uint8_t> buf(sz, 0);
+        size_t off = 0;
+        while (off < sz) {
+            size_t chunk = std::min<size_t>(1u << 20, sz - off);
+            vm_size_t g2 = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(sg.first + off),
+                                  (vm_size_t)chunk, (vm_address_t)(buf.data() + off),
+                                  &g2) != KERN_SUCCESS) break;
+            off += chunk;
+        }
+        [meta appendFormat:@"seg 0x%lx +0x%zx (file off 0x%lx)\n",
+            (unsigned long)sg.first, sz,
+            (unsigned long)ftell(f)];
+        fwrite(buf.data(), 1, buf.size(), f);
+    }
+    fclose(f);
+    [meta writeToFile:[doc stringByAppendingPathComponent:@"ued_data.meta.txt"]
+           atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    L(@"dumped __DATA segs -> %@", out);
+}
+
 // ---------------------------------------------------------------- entry
 static void runDump(void) {
     static int tries = 0;
     @autoreleasepool {
         collectSegs();
-        if (!g_pool && tries < 2) {
+        if (!g_pool && tries < 6) {
             bool ok = findPool(tries >= 1);          // 第一次只扫数据段, 之后才扫堆
             if (!ok) {
                 tries++;
-                L(@"FNamePool not ready, retry %d/2 in 8s", tries);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                L(@"FNamePool not ready, retry %d/6 in 10s", tries);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ runDump(); });
                 return;
             }
+        }
+        if (!g_pool && tries >= 6) {
+            L(@"GNames 定位失败 %d 次 -> dump __DATA 段供离线分析", tries);
+            dumpDataSeg();
         }
         @try { doDump(); } @catch (NSException* e) { L(@"EXCEPTION: %@", e); }
         if (g_fp) { fclose(g_fp); g_fp = NULL; }
