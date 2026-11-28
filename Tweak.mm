@@ -64,6 +64,33 @@ static std::string entryStr(const uint8_t *p, int len, bool wide) {
 struct Names {
     u64 blocksA = 0; int shift = 6; uint32_t curBlock = 0, cursor = 0;
     std::vector<std::vector<uint8_t>> blocks;
+    bool legacy = false; u64 chunksA = 0; int numEl = 0;
+    mutable std::unordered_map<uint32_t, std::string> cache;
+    // Legacy (UE 4.11-4.22): TNameEntryArray { FNameEntry** Chunks[128]; int NumElements; int NumChunks; }, 16384 per chunk,
+    // FNameEntry { int32 Index; FNameEntry* HashNext; char Name[] } -> name at +0x10
+    std::string getLegacy(uint32_t idx) const {
+        auto it = cache.find(idx); if (it != cache.end()) return it->second;
+        std::string r;
+        u64 ch = rv<u64>(chunksA + (u64)(idx / 16384) * 8);
+        u64 e = ch ? rv<u64>(ch + (u64)(idx % 16384) * 8) : 0;
+        if (e) {
+            int32_t id = rv<int32_t>(e); uint8_t b[258]; size_t got = 0;
+            memset(b, 0, sizeof(b));
+            for (size_t n : {(size_t)256, (size_t)64, (size_t)16}) if (rd(e + 0x10, b, n)) { got = n; break; }
+            if (got) {
+                if (!(id & 1)) r = std::string((const char *)b, strnlen((const char *)b, got));
+                else { int l = 0; while (l < (int)got / 2 - 1 && (b[l * 2] || b[l * 2 + 1])) l++; r = entryStr(b, l, true); }
+            }
+        }
+        cache[idx] = r; return r;
+    }
+    bool loadLegacy(u64 ca) {
+        int ne = rv<int32_t>(ca + 0x400), nc = rv<int32_t>(ca + 0x404);
+        if (ne < 1000 || ne > 0x200000 || nc < 1 || nc > 128) return false;
+        legacy = true; chunksA = ca; numEl = ne; cache.clear();
+        if (getLegacy(0) != "None") { legacy = false; return false; }
+        return true;
+    }
     // ba = address of Blocks[0] inside FNameEntryAllocator; CurrentBlock/Cursor sit right before it.
     bool load(u64 ba) {
         uint32_t cb = rv<uint32_t>(ba - 8), cur = rv<uint32_t>(ba - 4);
@@ -83,6 +110,7 @@ struct Names {
         return true;
     }
     std::string get(uint32_t idx) const {
+        if (legacy) return getLegacy(idx);
         size_t bi = idx >> 16, off = (idx & 0xFFFF) * 2;
         if (bi >= blocks.size()) return "";
         const uint8_t *p = blocks[bi].data() + off;
@@ -92,6 +120,7 @@ struct Names {
     }
     size_t each(const std::function<void(uint32_t, const std::string &)> &f) const {
         size_t n = 0;
+        if (legacy) { for (int i = 0; i < numEl; i++) { std::string s = getLegacy(i); if (!s.empty()) { f(i, s); n++; } } return n; }
         for (size_t b = 0; b < blocks.size(); b++) {
             size_t lim = (b == curBlock) ? cursor : 0x20000, off = 0;
             while (off + 2 <= lim) {
@@ -177,6 +206,15 @@ static std::string findEngineVer() {
                 }
                 p += 4; left = want - (size_t)(p - (const char *)buf.data());
             }
+            static const char w16[] = {'+', 0, '+', 0, 'U', 0, 'E', 0};
+            const char *q = (const char *)buf.data(); size_t lf = want;
+            while (lf > 16 && (q = (const char *)memmem(q, lf, w16, 8))) {
+                if ((q[8] == '4' || q[8] == '5') && q[9] == 0) {
+                    std::string r; for (int k = 0; k < 80 && q[k + 1] == 0 && q[k] >= 32 && q[k] < 127; k += 2) r += q[k];
+                    return r;
+                }
+                q += 8; lf = want - (size_t)(q - (const char *)buf.data());
+            }
         }
     }
     return "";
@@ -189,9 +227,10 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     LOG(@"Image base: 0x%llX", gBase);
     std::string ev = findEngineVer();
     LOG(@"Engine: %s", ev.empty() ? "(no ++UE string found - may not be UE)" : ev.c_str());
-    Names N; Objects O; u64 blocksA = 0, objA = 0; int noneHits = 0; size_t nCands = 0;
+    Names N; Objects O; u64 blocksA = 0, objA = 0; int noneHits = 0, legHits = 0; size_t nCands = 0; u64 legRef = 0; bool legPtr = false;
     static const u64 lockSz[] = {0xD0, 0x10, 0x30, 0x28};   // Blocks[] offset inside pool: iOS(pthread_rwlock 200B), small lock, Android...
     if (nOff) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) { if (!c) continue; for (u64 l : lockSz) if (N.load(c + l)) { blocksA = c + l; break; } if (blocksA) break; }
+    if (nOff && !blocksA) for (u64 c : {gBase + nOff, rv<u64>(gBase + nOff)}) if (c && N.loadLegacy(c)) { blocksA = c; legRef = gBase + nOff; legPtr = c != gBase + nOff; break; }
     if (oOff) for (u64 c : {gBase + oOff, rv<u64>(gBase + oOff)}) { if (!c) continue; for (bool fl : {false, true}) if (O.load(c + 0x10, fl)) { objA = c; break; } if (objA) break; }
     if (nOff && !blocksA) LOG(@"! manual GNames offset invalid, scanning...");
     if (oOff && !objA) LOG(@"! manual GObjects offset invalid, scanning...");
@@ -202,11 +241,21 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
         scanData([&](u64 a, const uint8_t *p) {
             if (!blocksA) {
                 u64 v = *(const u64 *)p;
-                if (v > 0x100000000ULL && v < 0x800000000000ULL && !(v & 0xF)) {
+                if (v > 0x100000000ULL && v < 0x800000000000ULL && !(v & 7)) {
                     uint8_t h[6];
                     if (rd(v, h, 6) && !memcmp(h + 2, "None", 4)) {
                         uint16_t hh = *(uint16_t *)h;
                         if ((hh >> 6) == 4 || (hh >> 1) == 4) { noneHits++; if (N.load(a)) blocksA = a; }
+                    }
+                    if (!blocksA) {   // legacy TNameEntryArray: E = table embedded at a, P = pointer at a -> table
+                        u64 x = rv<u64>(v); uint8_t n5[5];
+                        if (x > 0x100000000ULL && x < 0x800000000000ULL) {
+                            if (rd(x + 0x10, n5, 5) && !memcmp(n5, "None", 5)) { legHits++; if (N.loadLegacy(a)) { blocksA = a; legRef = a; legPtr = false; } }
+                            if (!blocksA) {
+                                u64 y = rv<u64>(x);
+                                if (y > 0x100000000ULL && y < 0x800000000000ULL && rd(y + 0x10, n5, 5) && !memcmp(n5, "None", 5)) { legHits++; if (N.loadLegacy(v)) { blocksA = v; legRef = a; legPtr = true; } }
+                            }
+                        }
                     }
                 }
             }
@@ -235,13 +284,16 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     }
     NSMutableString *off = [NSMutableString string];
     [off appendFormat:@"Image base (runtime): 0x%llX\nASLR slide: 0x%lX\nEngine: %s\n\n", gBase, (long)_dyld_get_image_vmaddr_slide(0), ev.empty() ? "(no ++UE string found)" : ev.c_str()];
-    if (blocksA) {
+    if (blocksA && N.legacy) {
+        LOG(@"GNames (legacy UE<4.23): +0x%llX %@", legRef - gBase, legPtr ? @"(pointer to table)" : @"(table itself)");
+        [off appendFormat:@"GNames (legacy TNameEntryArray, UE<4.23): 0x%llX  (%@)\nNum names: %d\n", legRef - gBase, legPtr ? @"global holds a pointer to the table" : @"table itself", N.numEl];
+    } else if (blocksA) {
         LOG(@"Name Blocks[]: +0x%llX", blocksA - gBase);
         [off appendFormat:@"FNamePool Blocks[]  : 0x%llX  (runtime 0x%llX)\nGNames (iOS, rwlock 200B = Blocks-0xD0): 0x%llX\nGNames (if Blocks-0x10)               : 0x%llX\n", blocksA - gBase, blocksA, blocksA - 0xD0 - gBase, blocksA - 0x10 - gBase];
-    } else { LOG(@"GNames not found (None-ptr hits: %d)", noneHits); [off appendFormat:@"GNames: NOT FOUND (pointers to 'None' entry: %d)\n", noneHits]; }
+    } else { LOG(@"GNames not found (None hits: new %d, legacy %d)", noneHits, legHits); [off appendFormat:@"GNames: NOT FOUND (None hits: new-pool %d, legacy %d)\n", noneHits, legHits]; }
     if (objA) { LOG(@"GObjects: +0x%llX  (%d objs)", objA - gBase, O.num); [off appendFormat:@"GUObjectArray      : 0x%llX  (runtime 0x%llX)\nNum objects: %d\n", objA - gBase, objA, O.num]; }
     else { LOG(@"GObjects not found (candidates: %zu)", nCands); [off appendFormat:@"GUObjectArray: NOT FOUND (candidates: %zu)\n", nCands]; }
-    if (blocksA) [off appendFormat:@"Name blocks: %zu, header len shift: %d (%@)\n", N.blocks.size(), N.shift, N.shift == 6 ? @"UE4.25+/UE5" : @"UE4.23-4.24"];
+    if (blocksA && !N.legacy) [off appendFormat:@"Name blocks: %zu, header len shift: %d (%@)\n", N.blocks.size(), N.shift, N.shift == 6 ? @"UE4.25+/UE5" : @"UE4.23-4.24"];
     [off appendString:@"\nUObject layout: vtable 0x0 | flags 0x8 | index 0xC | class 0x10 | name 0x18 | outer 0x20\n"];
 
     if (blocksA && objA) {
