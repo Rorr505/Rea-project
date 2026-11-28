@@ -232,6 +232,8 @@ static bool acceptBlocks(uintptr_t p, bool verbose) {
 
 struct Region { uintptr_t s, e; };
 
+static bool findObjectsLoose(const std::vector<Region>& rs); // forward decl
+
 static std::vector<Region> rwRegions(void) {
     std::vector<Region> v;
     vm_address_t a = 0;
