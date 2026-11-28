@@ -1,0 +1,355 @@
+// dumper.mm — UE5 iOS GNames / GUObjectArray 定位 + 全量 dump
+// 编译: GitHub Actions (macos-14, 真 iPhoneOS SDK)
+// 注入: Feather / 轻松签+ / ESign → dylib 必须放成 Evolution.app/dumper.dylib
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach/mach.h>
+#include <cstdint>
+#include <cstdarg>
+#include <string>
+#include <vector>
+#include <unordered_map>
+#include <algorithm>
+
+static uintptr_t g_base = 0;
+static std::vector<std::pair<uintptr_t, uintptr_t>> g_segs;
+static uintptr_t g_pool = 0, g_objs = 0, g_uarr = 0;
+static uint64_t  g_stride = 0x18;
+static uintptr_t g_blocks[8192];
+static uint32_t  g_numEl = 0, g_numCh = 0, g_maxEl = 0;
+static int       g_poolOK = 0, g_objsOK = 0, g_objN = 0, g_clsN = 0;
+static NSString* g_path = nil;
+static NSMutableString* g_out = nil;
+static FILE* g_fp = NULL;
+
+static void L(NSString* fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString* s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
+    if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
+    NSLog(@"[UED] %@", s);
+}
+
+// ---------------------------------------------------------------- 安全读
+static inline bool sr(uintptr_t a, void* d, size_t n) {
+    if (!a || a < 0x100000000ULL || (a >> 48) != 0) return false;
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a,
+                                         (vm_size_t)n, (vm_address_t)d, &got);
+    return kr == KERN_SUCCESS && got == (vm_size_t)n;
+}
+template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, sizeof(T)); }
+
+static bool ptrOk(uintptr_t a) {
+    uint32_t t = 0;
+    if (!a || a < 0x100000000ULL || (a >> 48) != 0 || (a & 7)) return false;
+    return sr(a, &t, 4);
+}
+
+// ---------------------------------------------------------------- 段
+static void collectSegs(void) {
+    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+    if (!mh) return;
+    g_base = (uintptr_t)mh;
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+            std::string nm(sg->segname);
+            if (nm.rfind("__DATA", 0) == 0) {
+                uintptr_t s = (uintptr_t)(sg->vmaddr + slide);
+                g_segs.push_back({s, s + (uintptr_t)sg->vmsize});
+            }
+        }
+        p += lc->cmdsize;
+    }
+}
+
+// ---------------------------------------------------------------- FName
+struct FNameHdr { uint16_t bIsWide : 1, ProbeHash : 5, Len : 10; };
+
+static void cacheBlocks(uintptr_t pool) {
+    memset(g_blocks, 0, sizeof g_blocks);
+    for (int i = 0; i < 8192; i++) {
+        uintptr_t b = 0;
+        if (!rd(pool + 0x10 + (uintptr_t)i * 8, b)) break;
+        if (!b) break;
+        g_blocks[i] = b;
+    }
+}
+
+static std::string fname(uint32_t id) {
+    uint32_t blk = id >> 16, off = id & 0xFFFF;
+    if (blk >= 8192 || !g_blocks[blk]) return std::string();
+    uintptr_t e = g_blocks[blk] + (uintptr_t)off * 2;
+    uint16_t raw = 0;
+    if (!rd(e, raw)) return std::string();
+    FNameHdr h; memcpy(&h, &raw, 2);
+    if (h.Len == 0 || h.Len > 1000) return std::string();
+    if (h.bIsWide) {
+        uint16_t w[1024];
+        if (!sr(e + 2, w, h.Len * 2)) return std::string();
+        std::string s;
+        for (int i = 0; i < h.Len; i++) s.push_back((char)(w[i] & 0x7F));
+        return s;
+    }
+    char c[1024];
+    if (!sr(e + 2, c, h.Len)) return std::string();
+    return std::string(c, h.Len);
+}
+
+static bool findPool(void) {
+    for (auto& sg : g_segs) {
+        for (uintptr_t p = sg.first; p + 0x10010 < sg.second; p += 8) {
+            uint32_t cb = 0, cc = 0;
+            if (!rd(p + 8, cb) || !rd(p + 12, cc)) continue;
+            if (cb > 8192 || cc < 0x1000 || cc > 0x10000) continue;
+            uintptr_t b0 = 0;
+            if (!rd(p + 16, b0) || !ptrOk(b0)) continue;
+            uint16_t raw = 0;
+            if (!rd(b0, raw)) continue;
+            FNameHdr h; memcpy(&h, &raw, 2);
+            if (h.bIsWide || h.Len != 4) continue;
+            char nm[5] = {0};
+            if (!sr(b0 + 2, nm, 4)) continue;
+            if (memcmp(nm, "None", 4) != 0) continue;
+            cacheBlocks(p);
+            if (fname(1).empty()) continue;
+            g_pool = p;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------- UObject
+struct Obj {
+    uintptr_t addr = 0, cls = 0, outer = 0;
+    uint32_t  ni = 0; int32_t nn = 0;
+    std::string name, cname;
+};
+
+static bool readObj(uintptr_t a, Obj& o) {
+    uint8_t b[0x28];
+    if (!sr(a, b, sizeof b)) return false;
+    o.addr = a;
+    o.cls   = *(uintptr_t*)(b + 0x10);
+    o.ni    = *(uint32_t*)(b + 0x18);
+    o.nn    = (int32_t)*(uint32_t*)(b + 0x1C);
+    o.outer = *(uintptr_t*)(b + 0x20);
+    if (!ptrOk(o.cls)) return false;
+    o.name = fname(o.ni);
+    return !o.name.empty();
+}
+static void clsName(Obj& o) {
+    uint32_t i = 0;
+    if (!rd(o.cls + 0x18, i)) { o.cname = "?"; return; }
+    o.cname = fname(i);
+    if (o.cname.empty()) o.cname = "?";
+}
+
+static bool probeArray(uintptr_t p) {
+    uintptr_t objs = 0;
+    uint32_t mx = 0, nm = 0, mc = 0, nc = 0;
+    if (!rd(p + 0x10, objs) || !ptrOk(objs)) return false;
+    if (!rd(p + 0x20, mx) || !rd(p + 0x24, nm)) return false;
+    if (!rd(p + 0x28, mc) || !rd(p + 0x2C, nc)) return false;
+    if (nm < 800 || mx < nm || nc < 1 || nc > 0x40 || mc < nc) return false;
+    uintptr_t c0 = 0;
+    if (!rd(objs, c0) || !ptrOk(c0)) return false;
+    int good = 0;
+    for (int i = 0; i < 32; i++) {
+        uintptr_t o = 0; Obj t;
+        if (rd(c0 + (uintptr_t)i * g_stride, o) && o && readObj(o, t)) good++;
+    }
+    if (good < 24) return false;
+    g_uarr = p; g_objs = objs; g_maxEl = mx; g_numEl = nm; g_numCh = nc;
+    return true;
+}
+
+static bool findArray(void) {
+    uint64_t st[2] = {0x18, 0x10};
+    for (int k = 0; k < 2; k++) {
+        g_stride = st[k];
+        for (auto& sg : g_segs)
+            for (uintptr_t p = sg.first; p + 0x40 < sg.second; p += 8)
+                if (probeArray(p)) return true;
+    }
+    return false;
+}
+
+static bool objAt(uint32_t i, Obj& o) {
+    uint32_t ci = i >> 16, ii = i & 0xFFFF;
+    if (!g_objs || ci >= g_numCh) return false;
+    uintptr_t c = 0;
+    if (!rd(g_objs + (uintptr_t)ci * 8, c) || !c) return false;
+    uintptr_t a = 0;
+    if (!rd(c + (uintptr_t)ii * g_stride, a) || !a) return false;
+    return readObj(a, o);
+}
+
+// ---------------------------------------------------------------- 成员
+static void dumpMembers(uintptr_t cls) {
+    uintptr_t ch = 0;
+    if (!rd(cls + 0x38, ch)) return;
+    int guard = 0;
+    while (ch && guard++ < 3000) {
+        uintptr_t nx = 0; rd(ch + 0x28, nx);
+        Obj f;
+        if (!readObj(ch, f)) break;
+        clsName(f);
+        if (f.cname.find("Function") != std::string::npos)
+            L(@"    UFUNCTION %s", f.name.c_str());
+        else if (f.cname.find("Property") != std::string::npos)
+            L(@"    UPROPERTY %s %s", f.cname.c_str(), f.name.c_str());
+        ch = nx;
+    }
+}
+
+// ---------------------------------------------------------------- dump
+static void doDump(void) {
+    L(@"==== UE5 iOS DUMP  base=%p  segs=%zu ====", (void*)g_base, g_segs.size());
+    for (auto& s : g_segs)
+        L(@"  %p - %p  (%.1f MB)", (void*)s.first, (void*)s.second,
+          (double)(s.second - s.first) / 1048576.0);
+
+    g_poolOK = findPool();
+    L(@"GNames(FNamePool) = %p  %@", (void*)g_pool, g_poolOK ? @"OK" : @"NOT FOUND");
+    if (!g_poolOK) return;
+
+    g_objsOK = findArray();
+    L(@"GUObjectArray = %p  ObjObjects=%p  Num=%u Max=%u Chunks=%u stride=0x%llx  %@",
+      (void*)g_uarr, (void*)g_objs, g_numEl, g_maxEl, g_numCh, g_stride,
+      g_objsOK ? @"OK" : @"NOT FOUND");
+    if (!g_objsOK) return;
+
+    L(@"---- OBJECTS ----");
+    Obj o;
+    for (uint32_t i = 0; i < g_numEl; i++) {
+        if (!objAt(i, o)) continue;
+        clsName(o);
+        g_objN++;
+        if (g_objN <= 20000)
+            L(@"[%06u] %p  %-42s %s", i, (void*)o.addr,
+              o.cname.c_str(), o.name.c_str());
+    }
+    L(@"objects = %d", g_objN);
+
+    L(@"---- CLASSES ----");
+    for (uint32_t i = 0; i < g_numEl; i++) {
+        if (!objAt(i, o)) continue;
+        clsName(o);
+        if (o.cname != "Class" && o.cname != "BlueprintGeneratedClass" &&
+            o.cname != "WidgetBlueprintGeneratedClass") continue;
+        g_clsN++;
+        L(@"class %s {", o.name.c_str());
+        dumpMembers(o.addr);
+        L(@"}");
+    }
+    L(@"classes = %d", g_clsN);
+
+    L(@"---- OFFSETS ----");
+    L(@"UObject  vtable 0x00 flags 0x08 idx 0x0C class 0x10 name 0x18 outer 0x20 sz 0x28");
+    L(@"UStruct  super 0x30 children 0x38 childProps 0x40 propsSize 0x48");
+    L(@"FNamePool lock 0x00 curBlock 0x08 curCursor 0x0C blocks 0x10");
+    L(@"FUObjectArray ObjObjects 0x10 ItemStride 0x%llx", g_stride);
+    L(@"DONE");
+}
+
+// ---------------------------------------------------------------- UI
+static UIWindow* keyWin(void) {
+    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
+        if ([sc isKindOfClass:UIWindowScene.class])
+            for (UIWindow* w in ((UIWindowScene*)sc).windows)
+                if (w.isKeyWindow) return w;
+    return UIApplication.sharedApplication.windows.firstObject;
+}
+
+@interface UIViewController (UEDump)
+- (void)uploadDump;
+@end
+
+static void showPanel(NSString* text) {
+    UIWindow* w = keyWin();
+    if (!w) return;
+    UIViewController* vc = [UIViewController new];
+    vc.view.backgroundColor = [UIColor blackColor];
+    vc.view.tag = 0x554544;
+
+    UITextView* tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.backgroundColor = [UIColor blackColor];
+    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    tv.font = [UIFont fontWithName:@"Menlo" size:9];
+    tv.editable = NO;
+    tv.text = text;
+    [vc.view addSubview:tv];
+
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(20, 60, 160, 44);
+    b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:1];
+    [b setTitle:@"Share / Exit" forState:UIControlStateNormal];
+    [b addTarget:vc action:@selector(uploadDump) forControlEvents:UIControlEventTouchUpInside];
+    [vc.view addSubview:b];
+
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [w.rootViewController presentViewController:vc animated:YES completion:nil];
+}
+
+@interface UIViewController (UEDump)
+@end
+@implementation UIViewController (UEDump)
+- (void)uploadDump {
+    NSURL* u = [NSURL fileURLWithPath:g_path];
+    UIActivityViewController* avc =
+        [[UIActivityViewController alloc] initWithActivityItems:@[u] applicationActivities:nil];
+    [self presentViewController:avc animated:YES completion:nil];
+}
+@end
+
+// ---------------------------------------------------------------- entry
+static void runDump(void) {
+    @autoreleasepool {
+        @try { doDump(); } @catch (NSException* e) { L(@"EXCEPTION: %@", e); }
+        if (g_fp) { fclose(g_fp); g_fp = NULL; }
+
+        UIApplication* app = UIApplication.sharedApplication;
+        if (app) app.applicationIconBadgeNumber = 21;
+
+        NSString* head = [g_out length] > 40000
+                       ? [g_out substringToIndex:40000]
+                       : g_out;
+        NSString* hdr = [NSString stringWithFormat:
+            @"objects=%d classes=%d\nGNames=%@  GObjectArray=%@\n\n%@\n\n[file]\n%@\n\n[head]\n%@",
+            g_objN, g_clsN, g_poolOK ? @"OK" : @"FAIL", g_objsOK ? @"OK" : @"FAIL",
+            g_path,
+            [NSString stringWithFormat:@"%.1f KB",
+             (double)[[NSData dataWithContentsOfFile:g_path] length] / 1024.0],
+            head];
+        showPanel(hdr);
+    }
+}
+
+__attribute__((constructor))
+static void entry(void) {
+    @autoreleasepool {
+        g_out = [NSMutableString new];
+        NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                            NSUserDomainMask, YES).firstObject;
+        g_path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
+        g_fp = fopen(g_path.UTF8String, "w");
+        L(@"dumper loaded -> %@", g_path);
+
+        UIApplication* app = UIApplication.sharedApplication;
+        if (app) app.applicationIconBadgeNumber = 42;   // 加载信号
+
+        collectSegs();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ runDump(); });
+    }
+}
