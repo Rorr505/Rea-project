@@ -1,50 +1,24 @@
-name: Build dumper.dylib
-
+name: Build UEDumper
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   workflow_dispatch:
-
 jobs:
   build:
-    runs-on: macos-15
-
+    runs-on: macos-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Show SDK
+      - uses: actions/checkout@v4
+      - name: Install Theos
         run: |
-          xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Compile dumper.dylib (arm64, iPhoneOS SDK)
-        run: |
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun --sdk iphoneos clang++ \
-            -arch arm64 \
-            -isysroot "$SDK" \
-            -miphoneos-version-min=14.0 \
-            -std=c++17 \
-            -O2 \
-            -fobjc-arc \
-            -fvisibility=hidden \
-            -dynamiclib \
-            -install_name @rpath/dumper.dylib \
-            -framework Foundation \
-            -framework UIKit \
-            dumper.mm \
-            -o dumper.dylib
-
-      - name: Ad-hoc sign
-        run: |
-          codesign -f -s - dumper.dylib
-          file dumper.dylib
-          otool -L dumper.dylib
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v5
+          brew install make ldid
+          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$HOME/theos"
+          rm -rf "$HOME/theos/sdks"
+          git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
+          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+      - name: Build
+        run: make FINALPACKAGE=1
+      - uses: actions/upload-artifact@v4
         with:
-          name: dumper-dylib
-          path: dumper.dylib
-          if-no-files-found: error
+          name: UEDumper-dylib
+          path: .theos/obj/UEDumper.dylib
