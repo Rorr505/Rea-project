@@ -72,26 +72,35 @@ static void scanAll(const std::function<void(u64, const uint8_t *, size_t, size_
     u64 bLo = (u64)buf.data();
     const u64 PG = (u64)vm_page_size;
     vm_address_t addr = 0; gRegs = 0; gBytes = 0;
+    auto readRange = [&](u64 rs, u64 re) {
+        for (u64 off = rs; off < re; off += CH) {
+            size_t want = (size_t)std::min<u64>(CH + PAD, re - off);
+            if (rd(off, buf.data(), want)) { gBytes += want; cb(off, buf.data(), want, (size_t)std::min<u64>(CH, re - off)); }
+        }
+    };
     while (true) {
-        vm_size_t size = 0; vm_region_basic_info_data_64_t info; mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
-        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        vm_size_t size = 0; vm_region_extended_info_data_t ex; mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO, (vm_region_info_t)&ex, &cnt, &obj) != KERN_SUCCESS) break;
         u64 start = addr, sz = size; addr += size;
-        bool skip = !(info.protection & VM_PROT_READ) || sz < PG || sz > (64ULL << 30) || (start <= bLo && bLo < start + sz);
+        vm_region_basic_info_data_64_t bi; mach_msg_type_number_t bc = VM_REGION_BASIC_INFO_COUNT_64; vm_address_t a2 = (vm_address_t)start; vm_size_t s2 = 0;
+        bool readable = vm_region_64(mach_task_self(), &a2, &s2, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &bc, &obj) == KERN_SUCCESS && (bi.protection & VM_PROT_READ);
+        bool skip = !readable || sz < PG || sz > (64ULL << 30) || (start <= bLo && bLo < start + sz);
         if (!skip) {
             size_t np = (size_t)(sz / PG);
-            std::vector<char> vec(np);
-            if (mincore((void *)start, (size_t)sz, vec.data()) == 0) {
-                gRegs++;
-                size_t i = 0;
-                while (i < np) {
-                    if (!(vec[i] & MINCORE_INCORE)) { i++; continue; }
-                    size_t j = i; while (j < np && (vec[j] & MINCORE_INCORE)) j++;
-                    u64 rs = start + (u64)i * PG, re = start + (u64)j * PG;
-                    for (u64 off = rs; off < re; off += CH) {
-                        size_t want = (size_t)std::min<u64>(CH + PAD, re - off);
-                        if (rd(off, buf.data(), want)) { gBytes += want; cb(off, buf.data(), want, (size_t)std::min<u64>(CH, re - off)); }
+            gRegs++;
+            if (ex.pages_swapped_out > 0 && sz <= (512ULL << 20)) {
+                // compressed pages are NOT reported by mincore -> read the whole region (reading faults them back in)
+                readRange(start, start + sz);
+            } else {
+                std::vector<char> vec(np);
+                if (mincore((void *)start, (size_t)sz, vec.data()) == 0) {
+                    size_t i = 0;
+                    while (i < np) {
+                        if (!(vec[i] & MINCORE_INCORE)) { i++; continue; }
+                        size_t j = i; while (j < np && (vec[j] & MINCORE_INCORE)) j++;
+                        readRange(start + (u64)i * PG, start + (u64)j * PG);
+                        i = j;
                     }
-                    i = j;
                 }
             }
         }
@@ -153,6 +162,22 @@ struct Names {
         blocks = std::move(bl); blocksA = ba; curBlock = cb; cursor = cur;
         return true;
     }
+    // Signature-free loader: Blocks[] is read until the first null pointer. Caller sets `shift` beforehand and validates by reading names.
+    bool loadRaw(u64 ba) {
+        std::vector<std::vector<uint8_t>> bl;
+        for (uint32_t i = 0; i < 8192; i++) {
+            u64 bp = rv<u64>(ba + (u64)i * 8); if (!bp) break;
+            if (bp < 0x100000000ULL || bp > 0x800000000000ULL) return false;
+            std::vector<uint8_t> b(0x20000);
+            if (!rd(bp, b.data(), b.size())) return false;
+            bl.push_back(std::move(b));
+        }
+        if (bl.empty()) return false;
+        uint32_t cur = rv<uint32_t>(ba - 4);
+        blocks = std::move(bl); blocksA = ba; legacy = false; cache.clear();
+        curBlock = (uint32_t)blocks.size() - 1; cursor = cur <= 0x20000 ? cur : 0x20000;
+        return true;
+    }
     std::string get(uint32_t idx) const {
         if (legacy) return getLegacy(idx);
         size_t bi = idx >> 16, off = (idx & 0xFFFF) * 2;
@@ -186,7 +211,7 @@ struct OA { u64 objs, pre; int32_t max, num, maxCh, numCh; };
 static bool plausibleOA(const OA &t) {
     if (t.objs < 0x100000000ULL || t.objs > 0x800000000000ULL || t.num < 1000 || t.num > t.max || t.max > 0x4000000) return false;
     if (t.maxCh < 1 || t.maxCh > 2048 || t.numCh < 1 || t.numCh > t.maxCh) return false;
-    if (t.numCh != (t.num + 65535) / 65536) return false;
+    if (t.numCh < (t.num + 65535) / 65536) return false;   // preallocated arrays have NumChunks == MaxChunks
     u64 ch = rv<u64>(t.objs); uint8_t tmp[24];
     return ch && rd(ch, tmp, 24);
 }
@@ -209,6 +234,7 @@ struct Objects {
             for (int ci = 0; ci < t.numCh; ci++) {
                 u64 ch = rv<u64>(t.objs + ci * 8ULL); if (!ch) break;
                 int cnt = std::min(65536, t.num - ci * 65536);
+                if (cnt <= 0) break;
                 std::vector<uint8_t> items((size_t)cnt * 24);
                 if (rd(ch, items.data(), items.size())) add(l, items.data(), cnt);
             }
@@ -370,7 +396,59 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
             }
             return n >= 20 && ok * 10 >= n * 9;
         };
-        if (!objA) for (auto &c : cands) { Objects t; if (t.load(c.first, c.second) && good(t)) { O = std::move(t); objA = c.first - 0x10; break; } }
+        // Structural check (no names needed): every object's class chain must reach a UClass whose class is itself.
+        auto structOK = [&](const Objects &t) {
+            int ok = 0, n = 0;
+            for (auto &o : t.list) {
+                if (n >= 200) break; n++;
+                u64 c = o.cls;
+                for (int h = 0; h < 5 && c > 0x100000000ULL && c < 0x800000000000ULL; h++) {
+                    u64 nx = rv<u64>(c + 0x10);
+                    if (nx == c) { ok++; break; }
+                    c = nx;
+                }
+            }
+            return n >= 50 && ok * 10 >= n * 9;
+        };
+        std::stable_sort(cands.begin(), cands.end(), [](const std::pair<u64, bool> &a, const std::pair<u64, bool> &b) { return !a.second && b.second; });
+        if (!objA) for (auto &c : cands) { Objects t; if (t.load(c.first, c.second) && (blocksA ? good(t) : structOK(t))) { O = std::move(t); objA = c.first - 0x10; break; } }
+
+        // GNames fallback: find Blocks[] by checking that name indices of real UObjects resolve to readable ASCII names.
+        if (!blocksA && objA) {
+            LOG(@"GNames signature search failed -> deriving from %d live objects (scanning __DATA)...", O.num);
+            std::vector<uint32_t> smp; std::unordered_set<uint32_t> seen;
+            for (auto &o : O.list) { if (smp.size() >= 8) break; if (o.name && (o.name >> 16) == 0 && seen.insert(o.name).second) smp.push_back(o.name); }
+            if (smp.size() >= 6) {
+                auto sampleOK = [&](u64 bp, uint32_t idx, int sh) {
+                    uint8_t b[66]; if (!rd(bp + (u64)(idx & 0xFFFF) * 2, b, sizeof b)) return false;
+                    uint16_t h = *(uint16_t *)b; int len = h >> sh;
+                    if ((h & 1) || len < 1 || len > 255) return false;
+                    for (int k = 0; k < std::min(len, 62); k++) if (b[2 + k] < 32 || b[2 + k] > 126) return false;
+                    return true;
+                };
+                scanData([&](u64 a, const uint8_t *p) {
+                    u64 bp = *(const u64 *)p;
+                    if (bp < 0x100000000ULL || bp > 0x800000000000ULL || (bp & 1)) return false;
+                    for (int sh : {6, 1}) {
+                        bool ok = true;
+                        for (size_t k = 0; k < 6 && ok; k++) ok = sampleOK(bp, smp[k], sh);
+                        if (!ok) continue;
+                        Names t; t.shift = sh;
+                        if (!t.loadRaw(a)) continue;
+                        int okc = 0, n = 0;
+                        for (auto &o : O.list) {
+                            if (n >= 300) break; n++;
+                            std::string str = t.get(o.name); bool pr = !str.empty();
+                            for (unsigned char ch : str) if (ch < 32 || ch > 126) { pr = false; break; }
+                            if (pr) okc++;
+                        }
+                        if (n >= 20 && okc * 10 >= n * 9) { N = std::move(t); blocksA = a; return true; }
+                    }
+                    return false;
+                });
+                if (blocksA) { LOG(@"GNames derived: Blocks[] at +0x%llX", blocksA - gBase); [extra appendString:@"GNames found by validating names of live UObjects (name pool has no standard 'None' signature in this build)\n"]; }
+            } else LOG(@"Not enough block-0 names among objects to derive GNames");
+        }
     }
     NSMutableString *off = [NSMutableString string];
     [off appendFormat:@"Image base (runtime): 0x%llX\nASLR slide: 0x%lX\nEngine: %s\n\n", gBase, (long)_dyld_get_image_vmaddr_slide(0), ev.empty() ? "(no ++UE string found)" : ev.c_str()];
