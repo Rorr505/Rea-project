@@ -4,7 +4,7 @@ include $(THEOS)/makefiles/common.mk
 
 LIBRARY_NAME = UEDumper
 UEDumper_FILES = Tweak.mm
-UEDumper_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+UEDumper_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-error
 UEDumper_CCFLAGS = -std=c++17
 UEDumper_FRAMEWORKS = UIKit Foundation
 
