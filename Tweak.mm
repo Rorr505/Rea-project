@@ -297,6 +297,110 @@ static NSString *hexs(u64 a, size_t n) {
     return h;
 }
 
+// Finds GUObjectArray without trusting layout heuristics:
+// 1) the UClass "Class" is the only object whose ClassPrivate (+0x10) points to itself
+// 2) every UClass has ClassPrivate == Class -> collect them (addr, index, name, outer)
+// 3) find the FUObjectItem array that holds those pointers at index*24, then the Objects** that points to it, then the static field that points to that
+static bool rescueObjects(Objects &O, u64 &objA, NSMutableString *extra) {
+    u64 iend = imageEnd();
+    std::vector<u64> selfs;
+    LOG(@"Rescue 1/5: hunting the self-referencing UClass 'Class'...");
+    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+        for (size_t i = 0; i + 0x20 <= n && i < cap; i += 8) {
+            if (*(const u64 *)(p + i + 0x10) != a + i) continue;
+            u64 vt = *(const u64 *)(p + i);
+            if (vt >= gBase && vt < iend && selfs.size() < 32) selfs.push_back(a + i);
+        }
+    });
+    [extra appendFormat:@"\n=== RESCUE ===\nself-referencing objects: %zu\n", selfs.size()];
+    for (u64 x : selfs) [extra appendFormat:@"  0x%llX  %@\n", x, hexs(x, 48)];
+    if (selfs.empty()) return false;
+    u64 sLo = *std::min_element(selfs.begin(), selfs.end()), sHi = *std::max_element(selfs.begin(), selfs.end());
+
+    LOG(@"Rescue 2/5: collecting UClass objects...");
+    std::vector<std::vector<Obj>> per(selfs.size());
+    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+        for (size_t i = 0x10; i + 0x18 <= n && i < cap; i += 8) {
+            u64 v = *(const u64 *)(p + i);
+            if (v < sLo || v > sHi) continue;
+            for (size_t k = 0; k < selfs.size(); k++) if (v == selfs[k]) {
+                const uint8_t *o = p + i - 0x10;
+                u64 vt = *(const u64 *)o; uint32_t ix = *(const uint32_t *)(o + 0xC);
+                if (vt < gBase || vt >= iend || ix >= 0x4000000) break;
+                per[k].push_back({a + i - 0x10, ix, *(const uint32_t *)(o + 0x18), *(const uint32_t *)(o + 0x1C), v, *(const u64 *)(o + 0x20)});
+                break;
+            }
+        }
+    });
+    size_t best = 0; for (size_t k = 1; k < per.size(); k++) if (per[k].size() > per[best].size()) best = k;
+    std::vector<Obj> &cl = per[best];
+    [extra appendFormat:@"Class = 0x%llX with %zu UClass objects\n", selfs[best], cl.size()];
+    for (size_t k = 0; k < cl.size() && k < 10; k++) [extra appendFormat:@"  obj 0x%llX idx=%u nameIdx=0x%X num=%u outer=0x%llX\n", cl[k].addr, cl[k].idx, cl[k].name, cl[k].num, cl[k].outer];
+    if (cl.size() < 100) return false;
+
+    // three objects from the most populated 64K chunk
+    std::unordered_map<uint32_t, std::vector<size_t>> byChunk;
+    for (size_t k = 0; k < cl.size(); k++) byChunk[cl[k].idx / 65536].push_back(k);
+    uint32_t ci = 0; size_t bestN = 0; for (auto &kv : byChunk) if (kv.second.size() > bestN) { bestN = kv.second.size(); ci = kv.first; }
+    auto &g = byChunk[ci]; if (g.size() < 3) return false;
+    Obj o1 = cl[g[0]], o2 = cl[g[g.size() / 2]], o3 = cl[g.back()];
+    if (o1.idx == o2.idx || o2.idx == o3.idx || o1.idx == o3.idx) return false;
+
+    LOG(@"Rescue 3/5: locating the FUObjectItem array...");
+    std::vector<u64> chunkBases;
+    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+        for (size_t i = 0; i + 8 <= n && i < cap; i += 8) {
+            if (*(const u64 *)(p + i) != o1.addr) continue;
+            u64 d1 = (u64)(o1.idx % 65536) * 24, X = a + i; if (X < d1) continue;
+            u64 cb = X - d1;
+            if (rv<u64>(cb + (u64)(o2.idx % 65536) * 24) == o2.addr && rv<u64>(cb + (u64)(o3.idx % 65536) * 24) == o3.addr && chunkBases.size() < 8) chunkBases.push_back(cb);
+        }
+    });
+    [extra appendFormat:@"FUObjectItem chunk bases found: %zu (chunk index %u)\n", chunkBases.size(), ci];
+    if (chunkBases.empty()) return false;
+
+    LOG(@"Rescue 4/5: locating Objects** ...");
+    u64 cLo = *std::min_element(chunkBases.begin(), chunkBases.end()), cHi = *std::max_element(chunkBases.begin(), chunkBases.end());
+    std::vector<std::pair<u64, u64>> objBases;
+    scanAll([&](u64 a, const uint8_t *p, size_t n, size_t cap) {
+        for (size_t i = 0; i + 8 <= n && i < cap; i += 8) {
+            u64 v = *(const u64 *)(p + i); if (v < cLo || v > cHi) continue;
+            for (u64 cb : chunkBases) if (v == cb && a + i >= (u64)ci * 8 && objBases.size() < 8) objBases.push_back({a + i - (u64)ci * 8, cb});
+        }
+    });
+    [extra appendFormat:@"Objects** candidates: %zu\n", objBases.size()];
+    if (objBases.empty()) return false;
+
+    LOG(@"Rescue 5/5: locating static GUObjectArray field...");
+    uint32_t maxIdx = 0; for (auto &o : cl) maxIdx = std::max(maxIdx, o.idx);
+    auto loadChunks = [&](u64 base, int num) {
+        std::vector<Obj> l;
+        for (int c = 0; (int64_t)c * 65536 < num; c++) {
+            u64 ch = rv<u64>(base + c * 8ULL); if (!ch) break;
+            int cnt = std::min(65536, num - c * 65536);
+            std::vector<uint8_t> items((size_t)cnt * 24);
+            if (rd(ch, items.data(), items.size())) O.add(l, items.data(), cnt);
+        }
+        if (l.size() < 100) return false;
+        O.list = std::move(l); O.num = num; return true;
+    };
+    for (auto &ob : objBases) {
+        std::vector<u64> fields;
+        scanData([&](u64 a, const uint8_t *p) { if (*(const u64 *)p == ob.first && fields.size() < 4) fields.push_back(a); return false; });
+        [extra appendFormat:@"Objects**=0x%llX  static fields pointing to it: %zu\n", ob.first, fields.size()];
+        for (u64 f : fields) {
+            [extra appendFormat:@"  field +0x%llX -> GUObjectArray(+0x10 back) +0x%llX\n  raw@field-0x10: %@\n  raw@field    : %@\n", f - gBase, f - 0x10 - gBase, hexs(f - 0x10, 32), hexs(f, 32)];
+            int mx = rv<int32_t>(f + 0x10), nu = rv<int32_t>(f + 0x14);
+            int num = (nu >= 1000 && nu <= mx) ? nu : (int)((maxIdx / 65536 + 1) * 65536);
+            if (loadChunks(ob.first, num)) { objA = f - 0x10; [extra appendFormat:@"GUObjectArray accepted: +0x%llX, %d objects (Num field %d)\n", objA - gBase, O.num, nu]; return true; }
+        }
+        // no static pointer found: still use the runtime Objects** so names can be derived
+        int num = (int)((maxIdx / 65536 + 1) * 65536);
+        if (loadChunks(ob.first, num)) { objA = ob.first; [extra appendString:@"No static GUObjectArray field found; objects loaded from runtime Objects** (offset below is NOT static)\n"]; return true; }
+    }
+    return false;
+}
+
 // ---------- main job ----------
 static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
     gBase = (u64)_dyld_get_image_header(0);
@@ -418,6 +522,8 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
         std::stable_sort(cands.begin(), cands.end(), [](const std::pair<u64, bool> &a, const std::pair<u64, bool> &b) { return !a.second && b.second; });
         if (!objA) for (auto &c : cands) { Objects t; if (t.load(c.first, c.second) && (blocksA ? good(t) : structOK(t))) { O = std::move(t); objA = c.first - 0x10; break; } }
 
+        if (!objA) { Objects t; u64 oa = 0; if (rescueObjects(t, oa, extra)) { O = std::move(t); objA = oa; } }
+
         // GNames fallback: find Blocks[] by checking that name indices of real UObjects resolve to readable ASCII names.
         if (!blocksA && objA) {
             LOG(@"GNames signature search failed -> deriving from %d live objects (scanning __DATA)...", O.num);
@@ -472,6 +578,10 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
                 if (ok) break;
             }
         }
+        if (objA && !blocksA) {
+            [extra appendString:@"\n=== DIAG live object name indices (first 24) ===\n"];
+            for (size_t k = 0; k < O.list.size() && k < 24; k++) [extra appendFormat:@"  idx=%u nameIdx=0x%X num=%u\n", O.list[k].idx, O.list[k].name, O.list[k].num];
+        }
         if (!blocksA) {
             [extra appendString:@"\n=== DIAG name strings in heap ===\n"];
             struct Nd { const char *s; size_t n; int cnt; std::vector<u64> at; };
@@ -482,7 +592,7 @@ static void doDump(int mode, u64 nOff, u64 oOff, NSString *dir) {
                     const uint8_t *q = p; size_t left = n;
                     while (left >= d.n && (q = (const uint8_t *)memmem(q, left, d.s, d.n))) {
                         size_t i = q - p; if (i >= cap) break;
-                        d.cnt++; if (d.at.size() < 3) d.at.push_back(a + i);
+                        d.cnt++; if (d.at.size() < (d.n == 12 && d.s[0] == 'B' && d.s[1] == 'y' ? 12 : 2)) d.at.push_back(a + i);
                         q++; left = n - (size_t)(q - p);
                     }
                 }
@@ -581,6 +691,9 @@ static UIViewController *topVC() {
 @property (nonatomic, strong) UITextField *fN, *fO;
 @property (nonatomic, copy) NSString *dir;
 @property (nonatomic) BOOL running;
+@property (nonatomic, strong) UILabel *status;
+@property (nonatomic, strong) UIActivityIndicatorView *spin;
+@property (nonatomic, copy) NSArray<UIButton *> *btns;
 + (void)boot;
 @end
 
@@ -615,7 +728,7 @@ static UITextField *mkField(NSString *ph) {
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     self.dir = [docs stringByAppendingPathComponent:@"UEDump"];
     CGFloat W = w.bounds.size.width, H = w.bounds.size.height;
-    CGFloat pw = MIN(340, W - 24), ph = MIN(480, H - 80), pad = 16, iw = pw - 2 * pad;
+    CGFloat pw = MIN(340, W - 24), ph = MIN(580, H - 60), pad = 16, iw = pw - 2 * pad;
 
     UIVisualEffectView *bl = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     bl.frame = CGRectMake((W - pw) / 2, (H - ph) / 2, pw, ph);
@@ -627,6 +740,12 @@ static UITextField *mkField(NSString *ph) {
     t.text = @"UE Dumper"; t.textColor = UIColor.whiteColor; t.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold]; [c addSubview:t];
     UILabel *s = [[UILabel alloc] initWithFrame:CGRectMake(pad, 43, iw, 16)];
     s.text = @"Unreal Engine 4.23+ / 5 · arm64"; s.textColor = [UIColor colorWithWhite:1 alpha:0.55]; s.font = [UIFont systemFontOfSize:12]; [c addSubview:s];
+
+    self.status = [[UILabel alloc] initWithFrame:CGRectMake(pad + iw - 150, 18, 150, 22)];
+    self.status.text = @"Ready"; self.status.textAlignment = NSTextAlignmentRight; self.status.textColor = UIColor.systemGreenColor;
+    self.status.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]; [c addSubview:self.status];
+    self.spin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.spin.color = UIColor.whiteColor; self.spin.hidesWhenStopped = YES; self.spin.center = CGPointMake(pad + iw - 160, 29); [c addSubview:self.spin];
 
     self.fN = mkField(@"GNames offset (hex, blank = auto)"); self.fN.frame = CGRectMake(pad, 70, iw, 36); [c addSubview:self.fN];
     self.fO = mkField(@"GObjects offset (hex, blank = auto)"); self.fO.frame = CGRectMake(pad, 112, iw, 36); [c addSubview:self.fO];
@@ -641,10 +760,13 @@ static UITextField *mkField(NSString *ph) {
     b3.frame = CGRectMake(pad, 208, bw, 42); b4.frame = CGRectMake(pad + bw + 10, 208, bw, 42);
     b5.frame = CGRectMake(pad, 258, iw, 42);
     for (UIView *v in @[b1, b2, b3, b4, b5]) [c addSubview:v];
+    self.btns = @[b1, b2, b3, b4];
 
     self.log = [[UITextView alloc] initWithFrame:CGRectMake(pad - 4, 308, iw + 8, ph - 308 - 12)];
-    self.log.backgroundColor = UIColor.clearColor; self.log.editable = NO; self.log.textColor = [UIColor colorWithWhite:1 alpha:0.85];
-    self.log.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular]; self.log.text = @"Ready.\n"; [c addSubview:self.log];
+    self.log.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; self.log.layer.cornerRadius = 10; self.log.editable = NO;
+    self.log.textColor = UIColor.whiteColor; self.log.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular];
+    self.log.attributedText = [[NSAttributedString alloc] initWithString:@"Ready.\n" attributes:@{NSFontAttributeName: [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular], NSForegroundColorAttributeName: UIColor.whiteColor}];
+    [c addSubview:self.log];
     [w addSubview:bl];
 
     UIButton *f = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -659,8 +781,10 @@ static UITextField *mkField(NSString *ph) {
     __weak UED *ws = self;
     gLog = ^(NSString *m) { dispatch_async(dispatch_get_main_queue(), ^{
         UED *u = ws; if (!u) return;
-        u.log.text = [u.log.text stringByAppendingFormat:@"%@\n", m];
-        [u.log scrollRangeToVisible:NSMakeRange(u.log.text.length, 0)]; }); };
+        NSMutableAttributedString *as = [[NSMutableAttributedString alloc] initWithAttributedString:u.log.attributedText];
+        [as appendAttributedString:[[NSAttributedString alloc] initWithString:[m stringByAppendingString:@"\n"] attributes:@{NSFontAttributeName: [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightRegular], NSForegroundColorAttributeName: UIColor.whiteColor}]];
+        u.log.attributedText = as;
+        [u.log scrollRangeToVisible:NSMakeRange(as.length, 0)]; }); };
 }
 - (void)pan:(UIPanGestureRecognizer *)g {
     UIView *v = g.view; CGPoint p = [g translationInView:v.superview];
@@ -674,11 +798,18 @@ static UITextField *mkField(NSString *ph) {
 - (void)run:(int)mode {
     if (self.running) { LOG(@"Busy..."); return; }
     self.running = YES; [self.panel endEditing:YES];
+    self.status.text = @"Running... keep app open"; self.status.textColor = UIColor.systemOrangeColor; [self.spin startAnimating];
+    for (UIButton *b in self.btns) { b.enabled = NO; b.alpha = 0.4; }
     u64 n = strtoull(self.fN.text.UTF8String, NULL, 16), o = strtoull(self.fO.text.UTF8String, NULL, 16);
     NSString *dir = self.dir;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         doDump(mode, n, o, dir);
-        dispatch_async(dispatch_get_main_queue(), ^{ self.running = NO; });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.running = NO; [self.spin stopAnimating];
+            self.status.text = @"DONE ✓"; self.status.textColor = UIColor.systemGreenColor;
+            for (UIButton *b in self.btns) { b.enabled = YES; b.alpha = 1; }
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
+        });
     });
 }
 - (void)bScan { [self run:W_OFF]; }
