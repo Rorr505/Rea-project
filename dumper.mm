@@ -162,6 +162,8 @@ static std::string fname(uint32_t id) {
 
 // FNameEntryAllocator = { FRWLock Lock(大小随平台变化); u32 CurrentBlock; u32 CurrentByteCursor; u8* Blocks[8192]; }
 // 不假设 Lock 的大小: 直接找 Blocks[0] (指向 "None" 条目), 再看它前面 8 字节的 CurrentBlock/Cursor.
+static void logHex(uintptr_t a, size_t before, size_t after);   // fwd decl
+
 static bool isNoneEntry(uintptr_t b0, uintptr_t ho) {
     if (!b0) return false;
     char nm[8] = {0};
@@ -646,10 +648,6 @@ static UIWindow* keyWin(void) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
-@interface UIViewController (UEDump)
-- (void)uploadDump;
-@end
-
 static void showPanel(NSString* text) {
     UIWindow* w = keyWin();
     if (!w) return;
@@ -678,6 +676,7 @@ static void showPanel(NSString* text) {
 }
 
 @interface UIViewController (UEDump)
+- (void)uploadDump;
 @end
 @implementation UIViewController (UEDump)
 - (void)uploadDump {
