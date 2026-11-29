@@ -232,8 +232,6 @@ static bool acceptBlocks(uintptr_t p, bool verbose) {
 
 struct Region { uintptr_t s, e; };
 
-static bool findObjectsLoose(const std::vector<Region>& rs); // forward decl
-
 static std::vector<Region> rwRegions(void) {
     std::vector<Region> v;
     vm_address_t a = 0;
@@ -753,6 +751,7 @@ static inline bool inImage(uintptr_t a) { return a >= g_imgLo && a < g_imgHi; }
 // 一个 64KB 块的前 N 个 entry 是否都像合法 FNameEntry（Len 1..96 且纯可打印 ASCII）
 static bool looksLikeNameBlock(uintptr_t blk, int cnt) {
     uintptr_t p = blk;
+    int ones = 0, maxLen = 0;
     for (int i = 0; i < cnt; i++) {
         uint16_t raw = 0;
         if (!rd(p, raw)) return false;
@@ -765,11 +764,38 @@ static bool looksLikeNameBlock(uintptr_t blk, int cnt) {
             unsigned char c = (unsigned char)buf[j];
             if (c < 0x20 || c > 0x7E) return false;
         }
+        // UTF-16 常量 ("N\0e\0t\0") 会被解析成大量 Len==1 的单字符 entry -> 排除
+        if (len == 1) ones++;
+        if (len > maxLen) maxLen = len;
         uintptr_t step = 2 + (uintptr_t)len;
         if (step & 1) step++;
         p += step;
     }
+    if (ones * 2 >= cnt) return false;   // 一半以上是单字符 = UTF-16 误判
+    if (maxLen < 4) return false;        // 至少要有一个 Len>=4 的名字
     return true;
+}
+
+
+// arr 可能是 Blocks[i]（不是 [0]）：往前回溯找合法的 CurrentBlock/CurrentByteCursor
+static bool huntPoolFrom(uintptr_t arr, const char* tag) {
+    for (int back = 0; back <= 160; back++) {
+        uintptr_t base = arr - (uintptr_t)back * 8;
+        uint32_t cb = 0, cc = 0;
+        if (!rd(base - 8, cb) || !rd(base - 4, cc)) return false;
+        if (cb > 8192) continue;
+        if (cc == 0 || cc > 0x20000) continue;      // FName block = 2*65536 = 0x20000
+        uintptr_t b0 = 0;
+        if (!rd(base, b0) || !ptrOk(b0)) continue;
+        if (!looksLikeNameBlock(b0, 6)) continue;
+        cacheBlocks(base);
+        std::string n0 = fname(0);
+        L(@"[%s] HUNT hit: pool=%p (back=%d) cb=%u cc=0x%x fname(0)='%s'",
+          tag, (void*)base, back, cb, cc, n0.c_str());
+        g_pool = base;
+        return true;
+    }
+    return false;
 }
 
 // 全内存找 Blocks[]：候选指针指向的块必须像 FName 表
@@ -797,8 +823,9 @@ static bool findPoolLoose(const std::vector<Region>& rs, int minBlk, const char*
                 rd(arr - 8, cb); rd(arr - 4, cc);
                 L(@"[%s] name-block candidate arr=%p block0=%p cb=%u cc=0x%x", tag, (void*)arr, (void*)b0, cb, cc);
                 if (hits <= 6) logHex(b0, 0, 0x30);
+                if (huntPoolFrom(arr, tag)) return true;
                 if (acceptBlocks(arr, false)) return true;
-                if (hits > 40) return false;
+                if (hits > 60) return false;
             }
         }
     }
