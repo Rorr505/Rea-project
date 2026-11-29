@@ -642,6 +642,9 @@ static void dumpMembers(uintptr_t cls) {
     }
 }
 
+// forward declaration (defined later in file)
+static bool findObjectsLoose(const std::vector<Region>& rs);
+
 // ---------------------------------------------------------------- dump
 static void doDump(void) {
     L(@"==== UE5 iOS DUMP  base=%p  segs=%zu ====", (void*)g_base, g_segs.size());
