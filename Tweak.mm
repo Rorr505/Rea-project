@@ -7,6 +7,7 @@
 #import <mach-o/loader.h>
 #import <mach/mach.h>
 #include <cstdint>
+#include <unistd.h>
 #include <cstring>
 #include <cstdarg>
 #include <cstdio>
@@ -30,12 +31,21 @@ static NSString* g_path = nil;
 static NSMutableString* g_out = nil;
 static FILE* g_fp = NULL;
 
+// 状态 (UI 读取): 0=idle 1=working 2=done 3=failed
+static NSString* g_status = @"Idle";
+static int       g_state  = 0;
+static void setStatus(int st, NSString* s) {
+    dispatch_async(dispatch_get_main_queue(), ^{ g_state = st; g_status = s; });
+}
+
 static void L(NSString* fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString* s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
-    if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
+    @synchronized (g_out) {
+        if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
+        if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
+    }
     NSLog(@"[UED] %@", s);
 }
 
@@ -642,20 +652,21 @@ static void dumpMembers(uintptr_t cls) {
     }
 }
 
-// forward declaration (defined later in file)
-static bool findObjectsLoose(const std::vector<Region>& rs);
-
 // ---------------------------------------------------------------- dump
+static bool findObjectsLoose(const std::vector<Region>& rs);   // fwd decl (defined later)
+
 static void doDump(void) {
     L(@"==== UE5 iOS DUMP  base=%p  segs=%zu ====", (void*)g_base, g_segs.size());
     for (auto& s : g_segs)
         L(@"  %p - %p  (%.1f MB)", (void*)s.first, (void*)s.second,
           (double)(s.second - s.first) / 1048576.0);
 
+    setStatus(1, @"Locating GNames…");
     g_poolOK = (g_pool != 0) || findPool(true);
     L(@"GNames(Blocks[]) = %p  %@", (void*)g_pool, g_poolOK ? @"OK" : @"NOT FOUND");
     if (!g_poolOK) return;
 
+    setStatus(1, @"Locating GUObjectArray…");
     g_objsOK = findArray();
     if (!g_objsOK) {
         g_objsOK = findObjectsLoose(rwRegions());
@@ -667,11 +678,14 @@ static void doDump(void) {
     if (!g_objsOK) return;
 
     L(@"---- OBJECTS ----");
+    setStatus(1, @"Dumping objects…");
     Obj o;
     for (uint32_t i = 0; i < g_numEl; i++) {
         if (!objAt(i, o)) continue;
         clsName(o);
         g_objN++;
+        if ((g_objN & 2047) == 0)
+            setStatus(1, [NSString stringWithFormat:@"Dumping objects… %d / %u", g_objN, g_numEl]);
         if (g_objN <= 20000)
             L(@"[%06u] %p  %-42s %s", i, (void*)o.addr,
               o.cname.c_str(), o.name.c_str());
@@ -679,12 +693,15 @@ static void doDump(void) {
     L(@"objects = %d", g_objN);
 
     L(@"---- CLASSES ----");
+    setStatus(1, @"Dumping classes…");
     for (uint32_t i = 0; i < g_numEl; i++) {
         if (!objAt(i, o)) continue;
         clsName(o);
         if (o.cname != "Class" && o.cname != "BlueprintGeneratedClass" &&
             o.cname != "WidgetBlueprintGeneratedClass") continue;
         g_clsN++;
+        if ((g_clsN & 63) == 0)
+            setStatus(1, [NSString stringWithFormat:@"Dumping classes… %d", g_clsN]);
         L(@"class %s {", o.name.c_str());
         dumpMembers(o.addr);
         L(@"}");
@@ -698,55 +715,6 @@ static void doDump(void) {
     L(@"FUObjectArray ObjObjects 0x10 ItemStride 0x%llx", g_stride);
     L(@"DONE");
 }
-
-// ---------------------------------------------------------------- UI
-static UIWindow* keyWin(void) {
-    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
-        if ([sc isKindOfClass:UIWindowScene.class])
-            for (UIWindow* w in ((UIWindowScene*)sc).windows)
-                if (w.isKeyWindow) return w;
-    return UIApplication.sharedApplication.windows.firstObject;
-}
-
-static void showPanel(NSString* text) {
-    UIWindow* w = keyWin();
-    if (!w) return;
-    UIViewController* vc = [UIViewController new];
-    vc.view.backgroundColor = [UIColor blackColor];
-    vc.view.tag = 0x554544;
-
-    UITextView* tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
-    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    tv.backgroundColor = [UIColor blackColor];
-    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
-    tv.font = [UIFont fontWithName:@"Menlo" size:9];
-    tv.editable = NO;
-    tv.text = text;
-    [vc.view addSubview:tv];
-
-    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(20, 60, 160, 44);
-    b.backgroundColor = [UIColor colorWithWhite:0.15 alpha:1];
-    [b setTitle:@"Share / Exit" forState:UIControlStateNormal];
-    [b addTarget:vc action:@selector(uploadDump) forControlEvents:UIControlEventTouchUpInside];
-    [vc.view addSubview:b];
-
-    vc.modalPresentationStyle = UIModalPresentationFullScreen;
-    [w.rootViewController presentViewController:vc animated:YES completion:nil];
-}
-
-@interface UIViewController (UEDump)
-- (void)uploadDump;
-@end
-@implementation UIViewController (UEDump)
-- (void)uploadDump {
-    NSURL* u = [NSURL fileURLWithPath:g_path];
-    UIActivityViewController* avc =
-        [[UIActivityViewController alloc] initWithActivityItems:@[u] applicationActivities:nil];
-    [self presentViewController:avc animated:YES completion:nil];
-}
-@end
-
 
 // =============================== 结构特征定位（不依赖 "None" 字符串） ===============================
 static inline bool inImage(uintptr_t a) { return a >= g_imgLo && a < g_imgHi; }
@@ -951,45 +919,352 @@ static bool probeHotPool(void) {
     return false;
 }
 
-// ---------------------------------------------------------------- seg dump
+
+// 全内存搜 "None"，靠 header(Len==4) 认出真正的 FNameEntry，再反推 Blocks[]
+static void scanNoneGlobal(void) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    auto rs = rwRegions();
+    std::vector<uintptr_t> hits;
+    scanMem(rs, "None", 4, 1, hits, 600);
+    L(@"scanNoneGlobal: regions=%zu  'None' hits=%zu", rs.size(), hits.size());
+    int real = 0;
+    for (size_t i = 0; i < hits.size() && real < 6; i++) {
+        uintptr_t h = hits[i];
+        uint16_t raw = 0;
+        if (!rd(h - 2, raw)) continue;
+        int wide = raw & 1;
+        int len  = (raw >> 6) & 0x3FF;
+        if (wide || len != 4) continue;           // 前面 2 字节必须是 Len==4 的 header
+        char nx4[5] = {0};
+        if (!sr(h + 4, nx4, 4)) continue;         // "None" 后面得接着下一个 entry 的开头
+        real++;
+        uintptr_t entry = h - 2;
+        L(@"  *** FName 'None' entry @%p header=0x%04x  next4=%02x %02x %02x %02x ***",
+          (void*)entry, raw, (unsigned char)nx4[0], (unsigned char)nx4[1],
+          (unsigned char)nx4[2], (unsigned char)nx4[3]);
+        logHex(entry, 0x10, 0x50);
+        // 直接以这个 entry 为 Blocks[0]，往前找谁指着它
+        for (uintptr_t scan = rs[0].s; scan < rs.back().e; ) { (void)scan; break; }
+        std::vector<uintptr_t> arrs;
+        uint64_t pat = (uint64_t)entry;
+        scanMem(rs, &pat, 8, 8, arrs, 12);
+        L(@"    指向该 entry 的指针数=%zu", arrs.size());
+        for (size_t k = 0; k < arrs.size() && k < 4; k++) {
+            L(@"      arr=%p", (void*)arrs[k]);
+            if (huntPoolFrom(arrs[k], "none-global")) return;
+        }
+    }
+    L(@"scanNoneGlobal: real FName 'None' entries=%d", real);
+}
+
+// ---------------------------------------------------------------- seg dump (ued_data.bin)
+static NSString* g_dataPath = nil;
+
+static NSString* docDir(void) {
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                               NSUserDomainMask, YES).firstObject;
+}
+
+// 流式写出所有可写段 -> Documents/ued_data.bin (+ ued_data.meta.txt)
 static void dumpDataSeg(void) {
-    NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                        NSUserDomainMask, YES).firstObject;
+    NSString* doc = docDir();
     NSString* out = [doc stringByAppendingPathComponent:@"ued_data.bin"];
+    g_dataPath = out;
     FILE* f = fopen(out.UTF8String, "wb");
-    if (!f) { L(@"dumpDataSeg: cannot open"); return; }
+    if (!f) { L(@"dumpDataSeg: cannot open %@", out); return; }
+
     NSMutableString* meta = [NSMutableString string];
     [meta appendFormat:@"base=0x%lx\n", (unsigned long)g_base];
+
+    const size_t CH = 1u << 20, PG = 0x4000;
+    std::vector<uint8_t> buf(CH);
+    size_t total = 0;
     for (auto& sg : g_segs) {
         size_t sz = (size_t)(sg.second - sg.first);
-        if (sz < 0x10000 || sz > (32u << 20)) continue;
-        std::vector<uint8_t> buf(sz, 0);
+        if (sz < 0x1000 || sz > ((size_t)512 << 20)) continue;
+        [meta appendFormat:@"seg 0x%lx +0x%zx (file off 0x%lx)\n",
+            (unsigned long)sg.first, sz, (unsigned long)ftell(f)];
         size_t off = 0;
         while (off < sz) {
-            size_t chunk = std::min<size_t>(1u << 20, sz - off);
-            vm_size_t g2 = 0;
-            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(sg.first + off),
-                                  (vm_size_t)chunk, (vm_address_t)(buf.data() + off),
-                                  &g2) != KERN_SUCCESS) break;
-            off += chunk;
+            size_t chunk = std::min<size_t>(CH, sz - off);
+            vm_size_t got = 0;
+            kern_return_t kr = vm_read_overwrite(mach_task_self(),
+                (vm_address_t)(sg.first + off), (vm_size_t)chunk,
+                (vm_address_t)buf.data(), &got);
+            if (kr != KERN_SUCCESS || got != chunk) {
+                // 某页不可读: 逐页重试, 读不了的补 0, 保证偏移不乱
+                for (size_t p = 0; p < chunk; p += PG) {
+                    size_t n = std::min<size_t>(PG, chunk - p);
+                    vm_size_t g2 = 0;
+                    if (vm_read_overwrite(mach_task_self(),
+                            (vm_address_t)(sg.first + off + p), (vm_size_t)n,
+                            (vm_address_t)(buf.data() + p), &g2) != KERN_SUCCESS || g2 != n)
+                        memset(buf.data() + p, 0, n);
+                }
+            }
+            fwrite(buf.data(), 1, chunk, f);
+            off += chunk; total += chunk;
+            setStatus(1, [NSString stringWithFormat:@"Writing ued_data.bin… %.1f MB",
+                          (double)total / 1048576.0]);
         }
-        [meta appendFormat:@"seg 0x%lx +0x%zx (file off 0x%lx)\n",
-            (unsigned long)sg.first, sz,
-            (unsigned long)ftell(f)];
-        fwrite(buf.data(), 1, buf.size(), f);
     }
     fclose(f);
+    [meta appendFormat:@"total=0x%zx\n", total];
     [meta writeToFile:[doc stringByAppendingPathComponent:@"ued_data.meta.txt"]
            atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    L(@"dumped __DATA segs -> %@", out);
+    L(@"dumped __DATA segs (%.1f MB) -> %@", (double)total / 1048576.0, out);
+}
+
+// ---------------------------------------------------------------- UI (小悬浮窗, 可开关, 带状态)
+static UIWindow* keyWin(void) {
+    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
+        if ([sc isKindOfClass:UIWindowScene.class])
+            for (UIWindow* w in ((UIWindowScene*)sc).windows)
+                if (w.isKeyWindow) return w;
+    return UIApplication.sharedApplication.windows.firstObject;
+}
+
+static UIViewController* topVC(void) {
+    UIViewController* v = keyWin().rootViewController;
+    while (v.presentedViewController) v = v.presentedViewController;
+    return v;
+}
+
+static UIColor* kAccent(void) { return [UIColor colorWithRed:1.0 green:0.55 blue:0.1 alpha:1]; }
+
+@interface UEDUI : NSObject
+@property (nonatomic, strong) UIView* bubble;
+@property (nonatomic, strong) UIView* bubbleDot;
+@property (nonatomic, strong) UIView* card;
+@property (nonatomic, strong) UIView* dot;
+@property (nonatomic, strong) UILabel* statusLbl;
+@property (nonatomic, strong) UIActivityIndicatorView* spin;
+@property (nonatomic, strong) UITextView* logTV;
+@property (nonatomic, strong) NSTimer* timer;
+@property (nonatomic, copy) NSString* lastLog;
++ (instancetype)shared;
+- (BOOL)install;
+@end
+
+@implementation UEDUI
+
++ (instancetype)shared {
+    static UEDUI* s; static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [UEDUI new]; });
+    return s;
+}
+
+- (UIButton*)btn:(NSString*)title frame:(CGRect)fr action:(SEL)sel filled:(BOOL)filled {
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = fr;
+    b.layer.cornerRadius = 10;
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [b setTitle:title forState:UIControlStateNormal];
+    if (filled) {
+        b.backgroundColor = kAccent();
+        [b setTitleColor:UIColor.blackColor forState:UIControlStateNormal];
+    } else {
+        b.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
+        [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    }
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (BOOL)install {
+    if (self.bubble) return YES;
+    UIWindow* w = keyWin();
+    if (!w) return NO;
+
+    CGRect sb = w.bounds;
+    UIEdgeInsets si = w.safeAreaInsets;
+    CGFloat cw = MIN(sb.size.width - 32, 330), ch = 340;
+
+    // ---- 悬浮按钮
+    UIView* b = [[UIView alloc] initWithFrame:CGRectMake(sb.size.width - 62, si.top + 70, 46, 46)];
+    b.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.92];
+    b.layer.cornerRadius = 23;
+    b.layer.borderWidth = 1.5;
+    b.layer.borderColor = kAccent().CGColor;
+    UILabel* t = [[UILabel alloc] initWithFrame:b.bounds];
+    t.text = @"UE"; t.textAlignment = NSTextAlignmentCenter;
+    t.textColor = kAccent();
+    t.font = [UIFont systemFontOfSize:15 weight:UIFontWeightHeavy];
+    [b addSubview:t];
+    UIView* bd = [[UIView alloc] initWithFrame:CGRectMake(32, 2, 12, 12)];
+    bd.layer.cornerRadius = 6; bd.layer.borderWidth = 1.5;
+    bd.layer.borderColor = [UIColor colorWithWhite:0.07 alpha:1].CGColor;
+    bd.backgroundColor = kAccent();
+    [b addSubview:bd];
+    [b addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggle)]];
+    [b addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)]];
+
+    // ---- 小卡片 (不全屏)
+    UIView* c = [[UIView alloc] initWithFrame:CGRectMake((sb.size.width - cw) / 2, si.top + 60, cw, ch)];
+    c.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.96];
+    c.layer.cornerRadius = 18;
+    c.layer.borderWidth = 1;
+    c.layer.borderColor = [kAccent() colorWithAlphaComponent:0.6].CGColor;
+    c.clipsToBounds = YES;
+
+    UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, cw - 70, 24)];
+    title.text = @"UE Dumper";
+    title.textColor = UIColor.whiteColor;
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
+    [c addSubview:title];
+
+    UIButton* x = [UIButton buttonWithType:UIButtonTypeSystem];
+    x.frame = CGRectMake(cw - 46, 8, 38, 32);
+    [x setTitle:@"✕" forState:UIControlStateNormal];
+    [x setTitleColor:[UIColor colorWithWhite:0.7 alpha:1] forState:UIControlStateNormal];
+    x.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    [x addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    [c addSubview:x];
+
+    // 状态行
+    UIView* pill = [[UIView alloc] initWithFrame:CGRectMake(12, 46, cw - 24, 50)];
+    pill.backgroundColor = [UIColor colorWithWhite:0.14 alpha:1];
+    pill.layer.cornerRadius = 12;
+    [c addSubview:pill];
+
+    UIView* d = [[UIView alloc] initWithFrame:CGRectMake(12, 19, 12, 12)];
+    d.layer.cornerRadius = 6; d.backgroundColor = kAccent();
+    [pill addSubview:d];
+    UIActivityIndicatorView* sp = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    sp.color = kAccent();
+    sp.center = CGPointMake(pill.bounds.size.width - 24, 25);
+    sp.hidesWhenStopped = YES;
+    [pill addSubview:sp];
+    UILabel* st = [[UILabel alloc] initWithFrame:CGRectMake(34, 4, pill.bounds.size.width - 70, 42)];
+    st.numberOfLines = 2;
+    st.textColor = UIColor.whiteColor;
+    st.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    st.text = @"Idle";
+    [pill addSubview:st];
+
+    // 日志
+    UITextView* tv = [[UITextView alloc] initWithFrame:CGRectMake(12, 104, cw - 24, ch - 104 - 58)];
+    tv.backgroundColor = [UIColor colorWithWhite:0.02 alpha:1];
+    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    tv.font = [UIFont fontWithName:@"Menlo" size:9];
+    tv.editable = NO;
+    tv.layer.cornerRadius = 10;
+    [c addSubview:tv];
+
+    // 按钮
+    CGFloat bw = (cw - 36) / 2;
+    [c addSubview:[self btn:@"Share dump" frame:CGRectMake(12, ch - 48, bw, 38)
+                     action:@selector(shareDump) filled:YES]];
+    [c addSubview:[self btn:@"Share ued_data.bin" frame:CGRectMake(24 + bw, ch - 48, bw, 38)
+                     action:@selector(shareData) filled:NO]];
+
+    self.bubble = b; self.bubbleDot = bd; self.card = c;
+    self.dot = d; self.statusLbl = st; self.spin = sp; self.logTV = tv;
+    [w addSubview:c];
+    [w addSubview:b];
+
+    self.timer = [NSTimer scheduledTimerWithTimeInterval:0.4 target:self
+                                                selector:@selector(tick) userInfo:nil repeats:YES];
+    [self tick];
+    return YES;
+}
+
+- (void)tick {
+    UIWindow* w = self.bubble.superview;
+    if (w) { [w bringSubviewToFront:self.card]; [w bringSubviewToFront:self.bubble]; }
+
+    UIColor* col;
+    switch (g_state) {
+        case 1:  col = kAccent(); break;                                           // working
+        case 2:  col = [UIColor colorWithRed:0.2 green:0.85 blue:0.4 alpha:1]; break; // done
+        case 3:  col = [UIColor colorWithRed:1 green:0.3 blue:0.3 alpha:1]; break;    // failed
+        default: col = [UIColor grayColor]; break;
+    }
+    self.dot.backgroundColor = col;
+    self.bubbleDot.backgroundColor = col;
+    self.statusLbl.text = g_status ?: @"Idle";
+    if (g_state == 1) { if (!self.spin.isAnimating) [self.spin startAnimating]; }
+    else [self.spin stopAnimating];
+
+    if (self.card.hidden) return;
+    NSString* tail = @"";
+    @synchronized (g_out) {
+        NSUInteger n = g_out.length;
+        tail = [g_out substringFromIndex:n > 3000 ? n - 3000 : 0];
+    }
+    if (![tail isEqualToString:self.lastLog]) {
+        self.lastLog = tail;
+        self.logTV.text = tail;
+        if (tail.length) [self.logTV scrollRangeToVisible:NSMakeRange(tail.length - 1, 1)];
+    }
+}
+
+- (void)toggle {
+    self.card.hidden = !self.card.hidden;
+    [self tick];
+}
+
+- (void)pan:(UIPanGestureRecognizer*)g {
+    UIView* v = g.view;
+    CGPoint tr = [g translationInView:v.superview];
+    v.center = CGPointMake(v.center.x + tr.x, v.center.y + tr.y);
+    [g setTranslation:CGPointZero inView:v.superview];
+}
+
+- (void)alert:(NSString*)msg {
+    UIAlertController* a = [UIAlertController alertControllerWithTitle:@"UE Dumper"
+        message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [topVC() presentViewController:a animated:YES completion:nil];
+}
+
+- (void)shareFile:(NSString*)path {
+    if (!path.length || ![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        [self alert:@"File not found yet."]; return;
+    }
+    UIActivityViewController* avc = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    avc.popoverPresentationController.sourceView = self.card;
+    avc.popoverPresentationController.sourceRect = self.card.bounds;
+    [topVC() presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)shareDump { [self shareFile:g_path]; }
+
+- (void)shareData {
+    if (g_state == 1) { [self alert:@"Still working. Share after the status shows Done."]; return; }
+    BOOL have = g_dataPath && [NSFileManager.defaultManager fileExistsAtPath:g_dataPath];
+    if (have) { [self shareFile:g_dataPath]; return; }
+    // 还没生成 -> 现在生成再分享
+    setStatus(1, @"Writing ued_data.bin…");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        if (g_segs.empty()) collectSegs();
+        dumpDataSeg();
+        setStatus(2, @"ued_data.bin ready");
+        dispatch_async(dispatch_get_main_queue(), ^{ [self shareFile:g_dataPath]; });
+    });
+}
+@end
+
+static void installUI(int n) {
+    if ([[UEDUI shared] install]) return;
+    if (n > 60) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ installUI(n + 1); });
 }
 
 // ---------------------------------------------------------------- entry
-static void runDump(void) {
+// 返回 true = 完成; false = 需要 10s 后重试
+static bool runDumpOnce(void) {
     static int tries = 0;
     @autoreleasepool {
+        setStatus(1, @"Scanning image segments…");
         collectSegs();
         if (!g_pool && tries < 6) {
+            setStatus(1, [NSString stringWithFormat:@"Locating GNames (try %d/6)…", tries + 1]);
             bool ok = probeHotPool();                // 先用静态热点直击
             if (!ok) ok = findPool(tries >= 1);      // 再退回扫描
             if (!ok) {
@@ -1003,49 +1278,59 @@ static void runDump(void) {
             if (!ok) {
                 tries++;
                 L(@"FNamePool not ready, retry %d/6 in 10s", tries);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ runDump(); });
-                return;
+                setStatus(1, [NSString stringWithFormat:@"GNames not ready, retry %d/6 in 10s…", tries]);
+                return false;
             }
         }
         if (!g_pool && tries >= 6) {
-            L(@"GNames 定位失败 %d 次 -> dump __DATA 段供离线分析", tries);
-            dumpDataSeg();
+            setStatus(1, @"Deep scan for FName 'None'…");
+            L(@"GNames locate failed %d times -> global None scan + dump __DATA", tries);
+            scanNoneGlobal();
         }
         @try { doDump(); } @catch (NSException* e) { L(@"EXCEPTION: %@", e); }
+
+        // 无论成败都导出 ued_data.bin
+        setStatus(1, @"Writing ued_data.bin…");
+        @try { dumpDataSeg(); } @catch (NSException* e) { L(@"EXCEPTION(dumpDataSeg): %@", e); }
+
         if (g_fp) { fclose(g_fp); g_fp = NULL; }
 
-        UIApplication* app = UIApplication.sharedApplication;
-        if (app) app.applicationIconBadgeNumber = 21;
-
-        NSString* head = [g_out length] > 40000
-                       ? [g_out substringToIndex:40000]
-                       : g_out;
-        NSString* hdr = [NSString stringWithFormat:
-            @"objects=%d classes=%d\nGNames=%@  GObjectArray=%@\n\n%@\n\n[file]\n%@\n\n[head]\n%@",
-            g_objN, g_clsN, g_poolOK ? @"OK" : @"FAIL", g_objsOK ? @"OK" : @"FAIL",
-            g_path,
-            [NSString stringWithFormat:@"%.1f KB",
-             (double)[[NSData dataWithContentsOfFile:g_path] length] / 1024.0],
-            head];
-        showPanel(hdr);
+        double mb = 0;
+        if (g_dataPath) {
+            NSDictionary* at = [NSFileManager.defaultManager attributesOfItemAtPath:g_dataPath error:nil];
+            mb = [at[NSFileSize] doubleValue] / 1048576.0;
+        }
+        bool good = g_poolOK && g_objsOK;
+        setStatus(good ? 2 : 3, [NSString stringWithFormat:
+            @"%@ objects=%d classes=%d | GNames %@ | GObjects %@ | ued_data.bin %.1f MB",
+            good ? @"Done —" : @"Finished with errors —",
+            g_objN, g_clsN, g_poolOK ? @"OK" : @"FAIL", g_objsOK ? @"OK" : @"FAIL", mb]);
     }
+    return true;
+}
+
+static void workerMain(void) {
+    @autoreleasepool {
+        setStatus(1, @"Waiting for game to load (6s)…");
+        sleep(6);
+    }
+    while (!runDumpOnce()) sleep(10);
 }
 
 __attribute__((constructor))
 static void entry(void) {
     @autoreleasepool {
         g_out = [NSMutableString new];
-        NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
-                                                            NSUserDomainMask, YES).firstObject;
-        g_path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
+        g_path = [docDir() stringByAppendingPathComponent:@"ue_dump.txt"];
         g_fp = fopen(g_path.UTF8String, "w");
         L(@"dumper loaded -> %@", g_path);
+        setStatus(1, @"Loaded, starting…");
 
-        UIApplication* app = UIApplication.sharedApplication;
-        if (app) app.applicationIconBadgeNumber = 42;   // 加载信号
+        dispatch_async(dispatch_get_main_queue(), ^{ installUI(0); });
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ runDump(); });
+        NSThread* th = [[NSThread alloc] initWithBlock:^{ workerMain(); }];
+        th.stackSize = 8u << 20;           // 大栈, 避免深递归
+        th.qualityOfService = NSQualityOfServiceUserInitiated;
+        [th start];
     }
 }
