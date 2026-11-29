@@ -1334,3 +1334,4 @@ static void entry(void) {
         [th start];
     }
 }
+#include "xref_pool.inc"
