@@ -14,6 +14,7 @@
 
 static uintptr_t g_base = 0;
 static FILE* g_fp = NULL;
+static NSString* g_path = nil;
 static NSMutableString* g_out = nil;
 
 static void L(NSString* fmt, ...) {
