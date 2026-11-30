@@ -1284,7 +1284,7 @@ static NSString* tailText(void) {
 @property (nonatomic, strong) NSArray<UILabel*>* chipVals;
 @property (nonatomic, strong) UITextView* logView;
 @property (nonatomic, strong) UIButton* runBtn;
-@property (nonatomic, strong) UIButton* copyBtn;
+@property (nonatomic, strong) UIButton* clipBtn;
 @property (nonatomic, strong) UIButton* allBtn;
 @property (nonatomic, strong) UIButton* shareBtn;
 @property (nonatomic, strong) NSArray<UIButton*>* expBtns;
@@ -1570,11 +1570,11 @@ static NSString* tailText(void) {
 
     // 操作按钮
     self.runBtn  = [self mkBtn:@"Run dump" bg:UE_ACCENT fg:UIColor.whiteColor size:14 action:@selector(runTapped) tag:0];
-    self.copyBtn = [self mkBtn:@"Copy log" bg:[UIColor colorWithWhite:1 alpha:0.12] fg:UIColor.whiteColor size:14 action:@selector(copyTapped) tag:0];
+    self.clipBtn = [self mkBtn:@"Copy log" bg:[UIColor colorWithWhite:1 alpha:0.12] fg:UIColor.whiteColor size:14 action:@selector(copyTapped) tag:0];
     UIStackView* ar = mkStack(UILayoutConstraintAxisHorizontal, 8);
     ar.distribution = UIStackViewDistributionFillEqually;
     [ar addArrangedSubview:self.runBtn];
-    [ar addArrangedSubview:self.copyBtn];
+    [ar addArrangedSubview:self.clipBtn];
     [st addArrangedSubview:ar];
 
     // 导出区
