@@ -10,7 +10,6 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -301,7 +300,7 @@ static bool findCfg(uintptr_t objs, uintptr_t hintKeys, Cfg& best) {
 done:
     if (hintKeys) {
         uint64_t kk[4] = {0,0,0,0};
-        if (rd(hintKeys, kk[0]) | rd(hintKeys + 8, kk[1]) | rd(hintKeys + 16, kk[2]) | rd(hintKeys + 24, kk[3])) {
+        if ((int)rd(hintKeys, kk[0]) | (int)rd(hintKeys + 8, kk[1]) | (int)rd(hintKeys + 16, kk[2]) | (int)rd(hintKeys + 24, kk[3])) {
             for (int i = 0; i < 4; i++) { feed(kk[i]); feed(kk[i] ^ kk[(i + 1) & 3]); }
         }
     }
@@ -379,17 +378,17 @@ static void heapFallback(uintptr_t objsHint) {
     long long scannedMB = 0, objsFound = 0;
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
 
-    mach_vm_address_t addr = 0x100000000ULL;
-    const mach_vm_address_t limit = 0x0000FF0000000000ULL;
+    vm_address_t addr = 0x100000000ULL;
+    const vm_address_t limit = 0x0000FF0000000000ULL;
     std::vector<uint8_t> buf;
 
     while (addr < limit) {
-        mach_vm_size_t rsz = 0;
+        vm_size_t rsz = 0;
         vm_region_basic_info_data_64_t bi;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
         mach_port_t op = MACH_PORT_NULL;
-        mach_vm_address_t q = addr;
-        kern_return_t kr = mach_vm_region(mach_task_self(), &q, &rsz, VM_REGION_BASIC_INFO_64,
+        vm_address_t q = addr;
+        kern_return_t kr = vm_region_64(mach_task_self(), &q, &rsz, VM_REGION_BASIC_INFO_64,
                                          (vm_region_info_t)&bi, &cnt, &op);
         if (op != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), op);
         if (kr != KERN_SUCCESS) break;
@@ -399,11 +398,11 @@ static void heapFallback(uintptr_t objsHint) {
         if (!(bi.protection & VM_PROT_READ)) continue;
         if (bi.protection & VM_PROT_EXECUTE) continue;
         if (rsz < 0x4000) continue;
-        if (rsz > (mach_vm_size_t)512 << 20) continue;          // 跳过纹理/音频大块
+        if (rsz > (vm_size_t)512 << 20) continue;          // 跳过纹理/音频大块
         if (scannedMB > 2048) break;
 
-        for (mach_vm_size_t off = 0; off < rsz; off += (mach_vm_size_t)1 << 20) {
-            size_t m = (size_t)std::min<mach_vm_size_t>((mach_vm_size_t)1 << 20, rsz - off);
+        for (vm_size_t off = 0; off < rsz; off += (vm_size_t)1 << 20) {
+            size_t m = (size_t)std::min<vm_size_t>((vm_size_t)1 << 20, rsz - off);
             if (m < 0x40) break;
             buf.resize(m);
             if (!sr((uintptr_t)(q + off), buf.data(), m)) continue;
