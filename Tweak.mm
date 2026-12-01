@@ -4,7 +4,6 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
-#import <mach/mach_vm.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -54,17 +53,17 @@ static bool looksLikeChunk(uintptr_t a, uint64_t stride, uint32_t base) {
 static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride) {
     std::vector<uintptr_t> res(nChunks, 0);
     uint32_t found = 0;
-    mach_vm_address_t addr = 0;
+    vm_address_t addr = 0;
     while (found < nChunks) {
-        mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
-        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
                            (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
         bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
-        if (ok && size >= 0x10000 && size <= (mach_vm_size_t)0x40000000) {
+        if (ok && size >= 0x10000 && size <= (vm_size_t)0x40000000) {
             std::vector<uint8_t> buf;
-            for (mach_vm_size_t off = 0; off < size; off += (4u << 20)) {
-                size_t n = (size_t)std::min<mach_vm_size_t>(4u << 20, size - off);
+            for (vm_size_t off = 0; off < size; off += (4u << 20)) {
+                size_t n = (size_t)std::min<vm_size_t>(4u << 20, size - off);
                 buf.assign(n, 0);
                 vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
@@ -134,7 +133,7 @@ static void runDump(void) {
 
         std::string best;
         uintptr_t bP = 0, bObjs = 0;
-        uint32_t bMx = 0, bNm = 0, bMc = 0, bNc = 0;
+        uint32_t bMx = 0, bNm = 0, bMc = 0, bNc = 0; (void)bMx; (void)bMc;
         int hits = 0;
         for (size_t off = 0; off + 0x38 <= sz; off += 8) {
             uintptr_t objs = *(uintptr_t*)(buf.data() + off + 0x10);
