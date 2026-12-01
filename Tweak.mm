@@ -31,36 +31,22 @@ template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, s
 static inline bool isHeap(uintptr_t v) { return v > 0x100000000ULL && (v >> 48) == 0 && (v & 7) == 0; }
 
 
-// ---- 回退: chunk 表被加密/混淆时, 直接在内存里找 FUObjectItem 数组 ----
-// 特征: 连续 item (stride) 的 Object 指针指向的 UObject, 其 +0xC InternalIndex 依次递增
-static bool itemIdx(uintptr_t itemAddr, uint32_t& idx) {
-    uintptr_t o = 0;
-    if (!rd(itemAddr, o) || !isHeap(o)) return false;
-    uint8_t b[0x20];
-    if (!sr(o, b, sizeof b)) return false;
-    uintptr_t cls = *(uintptr_t*)(b + 0x10);
-    if (!isHeap(cls) && !(cls > 0x100000000ULL && (cls >> 48) == 0)) return false;
-    idx = *(uint32_t*)(b + 0xC);
-    return true;
-}
-static bool looksLikeChunk(uintptr_t a, uint64_t stride, uint32_t base) {
-    for (uint32_t k = 0; k < 6; k++) {
-        uint32_t idx;
-        if (!itemIdx(a + (uintptr_t)k * stride, idx) || idx != base + k) return false;
-    }
-    return true;
-}
-static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride) {
+// ---- 回退: chunk 表被加密时, 直接在内存里找 FUObjectItem 数组 ----
+// 特征: 以 stride 排列的连续 item, 其 Object 指针指向的 UObject 的 +0xC InternalIndex 依次 +1
+// 不要求从 index 0 开始 (item0 可能是空的), 用投票反推 chunk 起始地址
+static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride, uint32_t maxElems) {
     std::vector<uintptr_t> res(nChunks, 0);
-    uint32_t found = 0;
+    std::vector<std::unordered_map<uintptr_t,int>> votes(nChunks);
+    long nHeap4 = 0, nDeref = 0, nCons = 0, nRegions = 0;
     vm_address_t addr = 0;
-    while (found < nChunks) {
+    while (true) {
         vm_size_t size = 0; vm_region_basic_info_data_64_t info;
         mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
         if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
-                           (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
         bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
-        if (ok && size >= 0x10000 && size <= (vm_size_t)0x40000000) {
+        if (ok && size >= 0x1000 && size <= (vm_size_t)0x40000000) {
+            nRegions++;
             std::vector<uint8_t> buf;
             for (vm_size_t off = 0; off < size; off += (4u << 20)) {
                 size_t n = (size_t)std::min<vm_size_t>(4u << 20, size - off);
@@ -68,26 +54,42 @@ static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride) {
                 vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
                                       (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
-                for (size_t i = 0; i + stride * 2 <= n; i += 8) {
-                    uintptr_t o = *(uintptr_t*)(buf.data() + i);
-                    if (!isHeap(o)) continue;
-                    uintptr_t o2 = *(uintptr_t*)(buf.data() + i + stride);
-                    if (!isHeap(o2)) continue;
-                    uint32_t idx;
-                    if (!itemIdx((uintptr_t)(addr + off + i), idx)) continue;
-                    if (idx % 0x10000 != 0 || idx / 0x10000 >= nChunks) continue;
-                    uint32_t ci = idx / 0x10000;
-                    if (res[ci]) continue;
-                    if (!looksLikeChunk((uintptr_t)(addr + off + i), stride, idx)) continue;
-                    res[ci] = (uintptr_t)(addr + off + i);
-                    found++;
-                    L(@"fallback chunk[%u] = %p (stride 0x%llx)", ci, (void*)res[ci], (unsigned long long)stride);
-                    if (found >= nChunks) break;
+                for (size_t i = 0; i + stride * 4 <= n; i += 8) {
+                    uintptr_t o[4]; bool good = true;
+                    for (int k = 0; k < 4; k++) {
+                        o[k] = *(uintptr_t*)(buf.data() + i + k * stride);
+                        if (!isHeap(o[k])) { good = false; break; }
+                    }
+                    if (!good) continue;
+                    nHeap4++;
+                    uint32_t idx[4]; bool d = true;
+                    for (int k = 0; k < 4; k++) {
+                        uint8_t b[0x14];
+                        if (!sr(o[k], b, sizeof b)) { d = false; break; }
+                        idx[k] = *(uint32_t*)(b + 0xC);
+                    }
+                    if (!d) continue;
+                    nDeref++;
+                    if (idx[0] >= maxElems) continue;
+                    if (idx[1] != idx[0] + 1 || idx[2] != idx[0] + 2 || idx[3] != idx[0] + 3) continue;
+                    nCons++;
+                    uint32_t ci = idx[0] >> 16;
+                    if (ci >= nChunks) continue;
+                    uintptr_t start = (uintptr_t)(addr + off + i) - (uintptr_t)(idx[0] & 0xFFFF) * stride;
+                    votes[ci][start]++;
                 }
-                if (found >= nChunks) break;
             }
         }
         addr += size;
+    }
+    L(@"scan stride 0x%llx: regions=%ld heap4=%ld deref=%ld consecutive=%ld",
+      (unsigned long long)stride, nRegions, nHeap4, nDeref, nCons);
+    for (uint32_t c = 0; c < nChunks; c++) {
+        int best = 0; uintptr_t bs = 0;
+        for (auto& kv : votes[c]) {
+            if (kv.second > best) { best = kv.second; bs = kv.first; }
+        }
+        if (best >= 3) { res[c] = bs; L(@"fallback chunk[%u] = %p votes=%d", c, (void*)bs, best); }
     }
     return res;
 }
@@ -221,10 +223,12 @@ static void runDump(void) {
             }
             if (!normal) {
                 L(@"!! chunk 指针无效(疑似加密) -> 启用内存扫描回退");
-                chunks = scanChunks(bNc, 0x18);
-                bool any = false; for (auto c : chunks) if (c) any = true;
-                if (!any) { L(@"fallback stride 0x18 无结果, 试 0x10"); chunks = scanChunks(bNc, 0x10); stride = 0x10; }
-                else stride = 0x18;
+                uint64_t tryS[3] = {0x18, 0x10, 0x20};
+                for (int t = 0; t < 3; t++) {
+                    chunks = scanChunks(bNc, tryS[t], bMx);
+                    bool any = false; for (auto c : chunks) if (c) any = true;
+                    if (any) { stride = tryS[t]; break; }
+                }
             }
         }
         L(@"---- OBJECTS ----");
