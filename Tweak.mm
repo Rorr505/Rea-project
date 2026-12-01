@@ -207,6 +207,136 @@ static void patternScan(void) {
     }
 }
 
+// ---- 不依赖 GUObjectArray: 直接在 heap 里找 UObject ----
+static void imageRange(uintptr_t& lo, uintptr_t& hi) {
+    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    lo = (uintptr_t)-1; hi = 0;
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+            if (sg->vmsize && strcmp(sg->segname, "__PAGEZERO") != 0) {
+                uintptr_t a = (uintptr_t)(sg->vmaddr + slide), b = a + (uintptr_t)sg->vmsize;
+                if (a < lo) lo = a;
+                if (b > hi) hi = b;
+            }
+        }
+        p += lc->cmdsize;
+    }
+}
+
+// UObjectBase: +0 vtable(在 image 内) +8 flags +0xC InternalIndex +0x10 ClassPrivate +0x18 Name +0x20 Outer
+static std::unordered_map<uint32_t, uintptr_t> heapScanObjects(uintptr_t imgLo, uintptr_t imgHi, uint32_t maxElems) {
+    std::unordered_map<uint32_t, uintptr_t> res;
+    long nVt = 0, nCand = 0, nDup = 0;
+    const vm_size_t STEP = 4u << 20;
+    double total = totalRW(0x1000, 0x40000000), done = 0;
+    vm_address_t addr = 0;
+    while (true) {
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        if (ok && size >= 0x1000 && size <= (vm_size_t)0x40000000) {
+            std::vector<uint8_t> buf;
+            for (vm_size_t off = 0; off < size; off += STEP) {
+                size_t n = (size_t)std::min<vm_size_t>(STEP + 0x40, size - off);
+                size_t lim = (off + STEP < size) ? (size_t)STEP : n;
+                buf.assign(n, 0);
+                done += std::min<vm_size_t>(STEP, size - off); stageProg(total > 0 ? done / total : 0);
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
+                                      (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
+                for (size_t i = 0; i + 0x28 <= n && i < lim; i += 8) {
+                    uint64_t v = *(uint64_t*)(buf.data() + i);
+                    if (v < imgLo || v >= imgHi || (v & 7)) continue;
+                    uint32_t idx = *(uint32_t*)(buf.data() + i + 0xC);
+                    if (idx >= maxElems) continue;
+                    uint64_t cls = *(uint64_t*)(buf.data() + i + 0x10);
+                    if (!isHeap(cls)) continue;
+                    uint64_t outer = *(uint64_t*)(buf.data() + i + 0x20);
+                    if (outer && !isHeap(outer)) continue;
+                    uint32_t nm = *(uint32_t*)(buf.data() + i + 0x18), nn = *(uint32_t*)(buf.data() + i + 0x1C);
+                    if (nm >= 0x4000000 || nn > 0x100000) continue;
+                    nVt++;
+                    uint8_t cb[0x20];
+                    if (!sr((uintptr_t)cls, cb, sizeof cb)) continue;
+                    uint64_t cv = *(uint64_t*)cb;
+                    if (cv < imgLo || cv >= imgHi || (cv & 7)) continue;
+                    if (*(uint32_t*)(cb + 0xC) >= maxElems) continue;
+                    nCand++;
+                    uintptr_t self = (uintptr_t)(addr + off + i);
+                    auto it = res.find(idx);
+                    if (it == res.end()) res[idx] = self; else nDup++;
+                }
+            }
+        }
+        addr += size;
+    }
+    L(@"heapScan: vtable+layout=%ld  validClass=%ld  uniqueIdx=%zu  dupIdx=%ld", nVt, nCand, res.size(), nDup);
+    return res;
+}
+
+// 反查: 内存里哪里有 "按 index 顺序排列的 UObject 指针数组" (即真正的 chunk), 并推测 chunk 指针的加密方式
+static void findItemArray(const std::unordered_map<uint32_t, uintptr_t>& m, uintptr_t e0) {
+    std::unordered_map<uintptr_t, uint32_t> a2i;
+    a2i.reserve(m.size() * 2);
+    for (auto& kv : m) a2i[kv.second] = kv.first;
+    const uint64_t strides[3] = {0x10, 0x18, 0x20};
+    std::unordered_map<uintptr_t, int> votes[3];
+    const vm_size_t STEP = 4u << 20;
+    double total = totalRW(0x1000, 0x40000000), done = 0;
+    vm_address_t addr = 0;
+    while (true) {
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        if (ok && size >= 0x1000 && size <= (vm_size_t)0x40000000) {
+            std::vector<uint8_t> buf;
+            for (vm_size_t off = 0; off < size; off += STEP) {
+                size_t n = (size_t)std::min<vm_size_t>(STEP + 0x80, size - off);
+                size_t lim = (off + STEP < size) ? (size_t)STEP : n;
+                buf.assign(n, 0);
+                done += std::min<vm_size_t>(STEP, size - off); stageProg(total > 0 ? done / total : 0);
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
+                                      (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
+                for (size_t i = 0; i + 8 <= n && i < lim; i += 8) {
+                    uint64_t q = *(uint64_t*)(buf.data() + i);
+                    if (!isHeap(q)) continue;
+                    auto it = a2i.find((uintptr_t)q);
+                    if (it == a2i.end()) continue;
+                    uint32_t k = it->second;
+                    for (int s = 0; s < 3; s++) {
+                        if (i + strides[s] + 8 > n) continue;
+                        uint64_t q2 = *(uint64_t*)(buf.data() + i + strides[s]);
+                        auto it2 = a2i.find((uintptr_t)q2);
+                        if (it2 == a2i.end() || it2->second != k + 1) continue;
+                        uintptr_t start = (uintptr_t)(addr + off + i) - (uintptr_t)(k & 0xFFFF) * strides[s];
+                        votes[s][start]++;
+                    }
+                }
+            }
+        }
+        addr += size;
+    }
+    for (int s = 0; s < 3; s++) {
+        std::vector<std::pair<uintptr_t,int>> v(votes[s].begin(), votes[s].end());
+        std::sort(v.begin(), v.end(), [](const std::pair<uintptr_t,int>& a, const std::pair<uintptr_t,int>& b){ return a.second > b.second; });
+        for (size_t i = 0; i < v.size() && i < 3; i++) {
+            L(@"itemArray stride 0x%llx cand %p votes=%d", (unsigned long long)strides[s], (void*)v[i].first, v[i].second);
+            if (i == 0 && v[i].second >= 100)
+                L(@"   e0=%p  ADD K=%p  XOR K=%p", (void*)e0, (void*)(e0 - v[i].first), (void*)(e0 ^ v[i].first));
+        }
+        if (v.empty()) L(@"itemArray stride 0x%llx: 无", (unsigned long long)strides[s]);
+    }
+}
+
 static void runDump(void) {
     @autoreleasepool {
         g_base = (uintptr_t)_dyld_get_image_header(0);
@@ -331,6 +461,7 @@ static void runDump(void) {
                 L(@"stride 判定: g18=%d g10=%d -> 用 0x%llx", g18, g10, (unsigned long long)stride);
             }
         }
+        std::unordered_map<uint32_t, uintptr_t> objMap; bool useMap = false;
         std::vector<uintptr_t> chunks(bNc, 0);
         {
             bool normal = true;
@@ -341,20 +472,18 @@ static void runDump(void) {
             }
             if (!normal) {
                 L(@"!! chunk 指针无效(疑似加密) -> 启用内存扫描回退");
-                uint64_t tryS[3] = {0x10, 0x18, 0x20};
-                uintptr_t e0 = 0, e1 = 0;
-                rd(bObjs, e0); if (bNc >= 2) rd(bObjs + 8, e1);
-                L(@"chunk table enc: e0=%p e1=%p", (void*)e0, (void*)e1);
-                bool resolved = false;
-                for (int t = 0; t < 3 && !resolved; t++) {
-                    stageBegin([NSString stringWithFormat:@"สแกนหา chunk (stride 0x%llx) %d/3", (unsigned long long)tryS[t], t + 1]);
-                    auto votes = scanVotes(bNc, tryS[t], bMx);
-                    std::vector<uintptr_t> out(bNc, 0);
-                    if (resolveChunks(votes, tryS[t], bObjs, e0, e1, bNc, out)) {
-                        chunks = out; stride = tryS[t]; resolved = true;
-                    }
-                }
-                if (!resolved) { L(@"!! 回退失败: 改用结构扫描"); patternScan(); }
+                uintptr_t e0 = 0;
+                rd(bObjs, e0);
+                L(@"chunk table enc: e0=%p", (void*)e0);
+                uintptr_t imgLo, imgHi; imageRange(imgLo, imgHi);
+                L(@"image range %p - %p", (void*)imgLo, (void*)imgHi);
+                stageBegin(@"สแกนหา UObject ใน heap");
+                objMap = heapScanObjects(imgLo, imgHi, bMx);
+                useMap = !objMap.empty();
+                if (useMap) {
+                    stageBegin(@"ตรวจหา chunk array / คีย์");
+                    findItemArray(objMap, e0);
+                } else L(@"!! heapScan 没找到 UObject (vtable 可能不在 image 内)");
             }
         }
         L(@"---- OBJECTS ----");
@@ -362,11 +491,17 @@ static void runDump(void) {
         for (uint32_t i = 0; i < bNm; i++) {
             uint32_t ci = i >> 16, ii = i & 0xFFFF;
             if ((i & 0x3FF) == 0) stageProg((double)i / bNm);
-            if ((int32_t)ci >= (int32_t)bNc) break;
-            uintptr_t chunk = chunks[ci];
-            if (!chunk) continue;
             uintptr_t o = 0;
-            if (!rd(chunk + (uintptr_t)ii * stride, o) || !o) continue;
+            if (useMap) {
+                auto it = objMap.find(i);
+                if (it == objMap.end()) continue;
+                o = it->second;
+            } else {
+                if ((int32_t)ci >= (int32_t)bNc) break;
+                uintptr_t chunk = chunks[ci];
+                if (!chunk) continue;
+                if (!rd(chunk + (uintptr_t)ii * stride, o) || !o) continue;
+            }
             uint8_t b[0x28];
             if (!sr(o, b, sizeof b)) continue;
             uintptr_t cls = *(uintptr_t*)(b + 0x10);
