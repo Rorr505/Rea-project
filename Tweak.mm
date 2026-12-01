@@ -4,6 +4,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -29,6 +30,68 @@ static inline bool sr(uintptr_t a, void* d, size_t n) {
 }
 template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, sizeof(T)); }
 static inline bool isHeap(uintptr_t v) { return v > 0x100000000ULL && (v >> 48) == 0 && (v & 7) == 0; }
+
+
+// ---- 回退: chunk 表被加密/混淆时, 直接在内存里找 FUObjectItem 数组 ----
+// 特征: 连续 item (stride) 的 Object 指针指向的 UObject, 其 +0xC InternalIndex 依次递增
+static bool itemIdx(uintptr_t itemAddr, uint32_t& idx) {
+    uintptr_t o = 0;
+    if (!rd(itemAddr, o) || !isHeap(o)) return false;
+    uint8_t b[0x20];
+    if (!sr(o, b, sizeof b)) return false;
+    uintptr_t cls = *(uintptr_t*)(b + 0x10);
+    if (!isHeap(cls) && !(cls > 0x100000000ULL && (cls >> 48) == 0)) return false;
+    idx = *(uint32_t*)(b + 0xC);
+    return true;
+}
+static bool looksLikeChunk(uintptr_t a, uint64_t stride, uint32_t base) {
+    for (uint32_t k = 0; k < 6; k++) {
+        uint32_t idx;
+        if (!itemIdx(a + (uintptr_t)k * stride, idx) || idx != base + k) return false;
+    }
+    return true;
+}
+static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride) {
+    std::vector<uintptr_t> res(nChunks, 0);
+    uint32_t found = 0;
+    mach_vm_address_t addr = 0;
+    while (found < nChunks) {
+        mach_vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (mach_vm_region(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                           (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        if (ok && size >= 0x10000 && size <= (mach_vm_size_t)0x40000000) {
+            std::vector<uint8_t> buf;
+            for (mach_vm_size_t off = 0; off < size; off += (4u << 20)) {
+                size_t n = (size_t)std::min<mach_vm_size_t>(4u << 20, size - off);
+                buf.assign(n, 0);
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
+                                      (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
+                for (size_t i = 0; i + stride * 2 <= n; i += 8) {
+                    uintptr_t o = *(uintptr_t*)(buf.data() + i);
+                    if (!isHeap(o)) continue;
+                    uintptr_t o2 = *(uintptr_t*)(buf.data() + i + stride);
+                    if (!isHeap(o2)) continue;
+                    uint32_t idx;
+                    if (!itemIdx((uintptr_t)(addr + off + i), idx)) continue;
+                    if (idx % 0x10000 != 0 || idx / 0x10000 >= nChunks) continue;
+                    uint32_t ci = idx / 0x10000;
+                    if (res[ci]) continue;
+                    if (!looksLikeChunk((uintptr_t)(addr + off + i), stride, idx)) continue;
+                    res[ci] = (uintptr_t)(addr + off + i);
+                    found++;
+                    L(@"fallback chunk[%u] = %p (stride 0x%llx)", ci, (void*)res[ci], (unsigned long long)stride);
+                    if (found >= nChunks) break;
+                }
+                if (found >= nChunks) break;
+            }
+        }
+        addr += size;
+    }
+    return res;
+}
 
 static void runDump(void) {
     @autoreleasepool {
@@ -94,6 +157,12 @@ static void runDump(void) {
         if (!bP) { L(@"!! GUObjectArray not found"); return; }
 
         // ---- 调试: chunk0 和前 4 个 item 的原始字节 ----
+        {
+            uint8_t sb[0x38] = {0}; NSMutableString* hx = [NSMutableString string];
+            if (sr(bP, sb, sizeof sb)) { for (int j = 0; j < 0x38; j++) [hx appendFormat:@"%02x ", sb[j]]; L(@"struct @%p: %@", (void*)bP, hx); }
+            uint8_t tb[0x20] = {0}; hx = [NSMutableString string];
+            if (sr(bObjs, tb, sizeof tb)) { for (int j = 0; j < 0x20; j++) [hx appendFormat:@"%02x ", tb[j]]; L(@"chunk table @%p: %@", (void*)bObjs, hx); }
+        }
         uintptr_t c0 = 0;
         if (!rd(bObjs, c0)) L(@"!! ObjObjects 不可读");
         else {
@@ -143,12 +212,28 @@ static void runDump(void) {
                 L(@"stride 判定: g18=%d g10=%d -> 用 0x%llx", g18, g10, (unsigned long long)stride);
             }
         }
+        std::vector<uintptr_t> chunks(bNc, 0);
+        {
+            bool normal = true;
+            for (uint32_t c = 0; c < bNc; c++) {
+                uintptr_t ch = 0;
+                if (!rd(bObjs + (uintptr_t)c * 8, ch) || !isHeap(ch)) { normal = false; break; }
+                chunks[c] = ch;
+            }
+            if (!normal) {
+                L(@"!! chunk 指针无效(疑似加密) -> 启用内存扫描回退");
+                chunks = scanChunks(bNc, 0x18);
+                bool any = false; for (auto c : chunks) if (c) any = true;
+                if (!any) { L(@"fallback stride 0x18 无结果, 试 0x10"); chunks = scanChunks(bNc, 0x10); stride = 0x10; }
+                else stride = 0x18;
+            }
+        }
         L(@"---- OBJECTS ----");
         for (uint32_t i = 0; i < bNm; i++) {
             uint32_t ci = i >> 16, ii = i & 0xFFFF;
             if ((int32_t)ci >= (int32_t)bNc) break;
-            uintptr_t chunk = 0;
-            if (!rd(bObjs + (uintptr_t)ci * 8, chunk) || !chunk) continue;
+            uintptr_t chunk = chunks[ci];
+            if (!chunk) continue;
             uintptr_t o = 0;
             if (!rd(chunk + (uintptr_t)ii * stride, o) || !o) continue;
             uint8_t b[0x28];
