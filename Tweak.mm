@@ -225,7 +225,7 @@ static bool findGUObjectArray(GUA& out) {
 //   x = Objs[chunk]; x ^= *(k1@static 0x1062aeee8); x = *(k2@static 0x1062aeee0) ^ ROR64(x, 62)
 // และ FUObjectItem ในบิลด์นี้ stride = 0x28 (smaddl ..., #0x28)
 enum { DM_PLAIN = 0, DM_XOR2, DM_ROR62 };
-static inline uint64_t ror64(uint64_t x, int n) { return (x >> n) | (x << (64 - n)); }
+static inline uint64_t ror64(uint64_t x, int n) { n &= 63; return n ? (x >> n) | (x << (64 - n)) : x; }
 static bool readKeys(uint64_t& k1, uint64_t& k2) {
     k1 = k2 = 0;
     if (!kKey1Static || !kKey2Static) return false;
@@ -240,45 +240,159 @@ static inline uint64_t decodeWith(int mode, uint64_t e, uint64_t k1, uint64_t k2
     }
 }
 static const char* modeName(int m) { return m == DM_ROR62 ? "k2^ror(e^k1,62)" : m == DM_XOR2 ? "e^k1^k2" : "plain"; }
-
-struct ItemLayout { uint64_t stride = 0x18; uint32_t off = 0; int mode = DM_PLAIN; int score = -1; };
-static ItemLayout g_item;
 static int g_chunkMode = DM_PLAIN;
 
-// หา stride / offset ของ Object* ใน FUObjectItem / วิธีถอดรหัส: item k ต้องชี้ไปที่ object ที่ InternalIndex == k
-static void detectItemLayout(uintptr_t c0) {
+// ---- ถอดรหัส Object* ใน FUObjectItem (รูปแบบทั่วไป) ----
+// kind0: e^A   kind1: e-A   kind2: A-e   kind3: ror(e^A, n)^B
+struct Xf { int kind = 0; int n = 0; uint64_t A = 0, B = 0; };
+static inline uint64_t xfApply(const Xf& x, uint64_t e) {
+    switch (x.kind) {
+        case 1: return e - x.A;
+        case 2: return x.A - e;
+        case 3: return ror64(e ^ x.A, x.n) ^ x.B;
+        default: return e ^ x.A;
+    }
+}
+static NSString* xfName(const Xf& x) {
+    switch (x.kind) {
+        case 1: return [NSString stringWithFormat:@"e-0x%llx", (unsigned long long)x.A];
+        case 2: return [NSString stringWithFormat:@"0x%llx-e", (unsigned long long)x.A];
+        case 3: return [NSString stringWithFormat:@"ror(e^0x%llx,%d)^0x%llx", (unsigned long long)x.A, x.n, (unsigned long long)x.B];
+        default: return x.A ? [NSString stringWithFormat:@"e^0x%llx", (unsigned long long)x.A] : @"plain";
+    }
+}
+struct ItemLayout { uint64_t stride = 0x18; uint32_t off = 0; Xf xf; int score = -1; };
+static ItemLayout g_item;
+
+static int scoreItems(const uint8_t* b, uint64_t st, uint32_t off, const Xf& xf, int N) {
+    int sc = 0;
+    for (int k = 1; k < N; k++) {
+        uint64_t e = *(const uint64_t*)(b + (size_t)k * st + off);
+        if (!e) continue;
+        uint64_t o = xfApply(xf, e);
+        if (!isHeap(o)) continue;
+        uint8_t h[0x14];
+        if (!sr((uintptr_t)o, h, sizeof h)) continue;
+        uintptr_t vt = *(uintptr_t*)h;
+        if (vt < g_imgLo || vt >= g_imgHi) continue;
+        sc += 1;
+        if (*(uint32_t*)(h + kOffIndex) == (uint32_t)k) sc += 4;
+    }
+    return sc;
+}
+
+static void detectItemLayout(uintptr_t c0, uint32_t num) {
     uint64_t k1 = 0, k2 = 0; bool haveKeys = readKeys(k1, k2);
     const uint64_t strides[] = {0x28, 0x18, 0x20, 0x10, 0x30, 0x38, 0x40};
-    const int N = 64;
-    std::vector<uint8_t> b(0x40 * N);
-    ItemLayout best;
-    for (uint64_t st : strides) {
-        if (!sr(c0, b.data(), (size_t)(st * N))) continue;
-        for (uint32_t off = 0; off + 8 <= st; off += 8) {
-            for (int mode = 0; mode < 3; mode++) {
-                if (mode != DM_PLAIN && !haveKeys) continue;
-                int sc = 0;
-                for (int k = 1; k < N; k++) {
-                    uint64_t e = *(uint64_t*)(b.data() + (size_t)k * st + off);
-                    if (!e) continue;
-                    uint64_t o = decodeWith(mode, e, k1, k2);
-                    if (!isHeap(o)) continue;
-                    uint8_t h[0x14];
-                    if (!sr((uintptr_t)o, h, sizeof h)) continue;
-                    uintptr_t vt = *(uintptr_t*)h;
-                    if (vt < g_imgLo || vt >= g_imgHi) continue;
-                    sc += 1;
-                    if (*(uint32_t*)(h + kOffIndex) == (uint32_t)k) sc += 4;
-                }
-                if (sc >= 8) L(@"  item layout cand: stride=0x%llx off=+0x%x mode=%s score=%d", (unsigned long long)st, off, modeName(mode), sc);
-                if (sc > best.score) { best.stride = st; best.off = off; best.mode = mode; best.score = sc; }
+    // ---- raw dump ให้ตรวจเอง ----
+    {
+        std::vector<uint8_t> r(0x28 * 12);
+        if (sr(c0, r.data(), r.size())) {
+            L(@"raw items @%p (stride 0x28 x12):", (void*)c0);
+            for (int k = 0; k < 12; k++) {
+                NSMutableString* hx = [NSMutableString string];
+                for (int j = 0; j < 0x28; j++) [hx appendFormat:@"%02x%s", r[k * 0x28 + j], (j % 8 == 7) ? " " : ""];
+                L(@"  [%2d] %@", k, hx);
             }
         }
     }
-    if (best.score < 8) { L(@"!! ไม่เจอ layout ของ item ที่เชื่อถือได้ (best score=%d) ใช้ค่าเริ่มต้น", best.score); best = ItemLayout(); }
+    ItemLayout best;
+    // ---- A) ตระกูล ror(e^A,n)^B โดย A,B ∈ {0,k1,k2,k1^k2} ----
+    {
+        const int N = 64;
+        std::vector<uint8_t> b(0x40 * N);
+        uint64_t keys[4] = {0, k1, k2, k1 ^ k2};
+        int na = haveKeys ? 4 : 1;
+        for (uint64_t st : strides) {
+            if (!sr(c0, b.data(), (size_t)(st * N))) continue;
+            for (uint32_t off = 0; off + 8 <= st; off += 8)
+                for (int ai = 0; ai < na; ai++) for (int bi = 0; bi < na; bi++) for (int n = 0; n < 64; n++) {
+                    if (!haveKeys && n) break;
+                    Xf xf; xf.kind = 3; xf.n = n; xf.A = keys[ai]; xf.B = keys[bi];
+                    int sc = scoreItems(b.data(), st, off, xf, N);
+                    if (sc >= 8) L(@"  cand A: stride=0x%llx off=+0x%x %@ score=%d", (unsigned long long)st, off, xfName(xf), sc);
+                    if (sc > best.score) { best.stride = st; best.off = off; best.xf = xf; best.score = sc; }
+                }
+        }
+    }
+    // ---- B) known-plaintext: ใช้ object จริงจาก heap หา key คงที่ ----
+    if (best.score < 8) {
+        L(@"stage B: known-plaintext (สแกน heap หา object จริง)");
+        stageBegin(@"สแกน heap หา object จริง");
+        std::unordered_map<uint32_t, std::vector<uintptr_t>> S;
+        walkRW(0x40, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
+            for (size_t off = 0; off < lim && off + 0x28 <= n; off += 8) {
+                uint64_t vt = *(const uint64_t*)(b + off);
+                if (vt < g_imgLo || vt >= g_imgHi || (vt & 7)) continue;
+                uint32_t idx = *(const uint32_t*)(b + off + 0xC);
+                if (idx >= num) continue;
+                uint64_t cls = *(const uint64_t*)(b + off + 0x10);
+                if (!isHeap(cls)) continue;
+                uint64_t outer = *(const uint64_t*)(b + off + 0x20);
+                if (outer && !isHeap(outer)) continue;
+                auto& v = S[idx];
+                if (v.size() < 8) v.push_back(a + off);
+            }
+        });
+        L(@"heap objects: distinct index = %zu", S.size());
+        const int N2 = 512;
+        std::vector<uint8_t> big(0x40 * N2);
+        auto has = [&](uint32_t k, uint64_t d) {
+            auto it = S.find(k); if (it == S.end()) return false;
+            for (uintptr_t x : it->second) if (x == d) return true;
+            return false;
+        };
+        int bestM = 0;
+        for (uint64_t st : strides) {
+            if (g_cancel) break;
+            if (!sr(c0, big.data(), (size_t)(st * N2))) continue;
+            for (uint32_t off = 0; off + 8 <= st; off += 8) {
+                auto E = [&](int k) { return *(const uint64_t*)(big.data() + (size_t)k * st + off); };
+                auto test = [&](const Xf& xf) {
+                    int m = 0, seen = 0;
+                    for (int k = 1; k < N2; k++) {
+                        uint64_t e = E(k); if (!e) continue;
+                        if (S.find(k) == S.end()) continue;
+                        seen++;
+                        if (has(k, xfApply(xf, e))) m++;
+                        else if (seen >= 6 && m < 2) return 0;
+                    }
+                    return m;
+                };
+                int tried = 0;
+                for (int k0 = 1; k0 < N2 && tried < 3; k0++) {
+                    uint64_t e = E(k0);
+                    if (!e || S.find(k0) == S.end()) continue;
+                    tried++;
+                    for (uintptr_t X : S[k0]) {
+                        Xf cands[3 + 63];
+                        int nc = 0;
+                        cands[nc].kind = 0; cands[nc++].A = e ^ X;
+                        cands[nc].kind = 1; cands[nc++].A = e - X;
+                        cands[nc].kind = 2; cands[nc++].A = e + X;
+                        for (int n = 1; n < 64; n++) { cands[nc].kind = 3; cands[nc].n = n; cands[nc].A = 0; cands[nc++].B = ror64(e, n) ^ X; }
+                        for (int ci = 0; ci < nc; ci++) {
+                            int m = test(cands[ci]);
+                            if (m > bestM) {
+                                bestM = m;
+                                if (m >= 16) {
+                                    best.stride = st; best.off = off; best.xf = cands[ci]; best.score = 1000 + m;
+                                    L(@"  cand B: stride=0x%llx off=+0x%x %@ matches=%d", (unsigned long long)st, off, xfName(cands[ci]), m);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (best.score < 8) {
+        L(@"!! ไม่เจอ layout ของ item (best score=%d) — ส่ง log (raw items ด้านบน) มาให้ดู", best.score);
+        best = ItemLayout();
+    }
     g_item = best;
-    L(@"ใช้ FUObjectItem: stride=0x%llx  Object* ที่ +0x%x  decode=%s  (score=%d)",
-      (unsigned long long)g_item.stride, g_item.off, modeName(g_item.mode), g_item.score);
+    L(@"ใช้ FUObjectItem: stride=0x%llx  Object* ที่ +0x%x  decode=%@  (score=%d)",
+      (unsigned long long)g_item.stride, g_item.off, xfName(g_item.xf), g_item.score);
 }
 
 typedef std::unordered_map<uintptr_t, int> VoteMap;
@@ -379,13 +493,13 @@ static bool resolveChunks(const GUA& g, std::vector<uintptr_t>& chunks, uint64_t
             if (g.max) {
                 uint64_t s2 = 0x18;
                 ok = recoverChunks(g, enc, chunks, s2);
-                if (ok) { stride = s2; L(@"chunk0 = %p", (void*)chunks[0]); detectItemLayout(chunks[0]); stride = g_item.stride; return true; }
+                if (ok) { stride = s2; L(@"chunk0 = %p", (void*)chunks[0]); detectItemLayout(chunks[0], g.num); stride = g_item.stride; return true; }
             }
         }
     }
     if (!ok || !chunks[0]) return false;
     L(@"chunk0 = %p", (void*)chunks[0]);
-    detectItemLayout(chunks[0]);
+    detectItemLayout(chunks[0], g.num);
     stride = g_item.stride;
     return true;
 }
@@ -408,7 +522,7 @@ static void enumerateObjects(const GUA& g, const std::vector<uintptr_t>& chunks,
         for (uint32_t k = 0; k < cnt; k++) {
             uint64_t oe = *(uint64_t*)(cbuf.data() + (size_t)k * stride + g_item.off);
             if (!oe) continue;
-            uint64_t o = decodeWith(g_item.mode, oe, k1, k2);
+            uint64_t o = xfApply(g_item.xf, oe);
             if (!isHeap(o)) continue;
             uint8_t b[0x28];
             if (!sr((uintptr_t)o, b, sizeof b)) continue;
@@ -498,6 +612,21 @@ static bool findNamePool(void) {
         }
     }
     L(@"!! ไม่เจอ GNames — จะออกเป็น N<index> แทนชื่อ");
+    {
+        stageBegin(@"ตรวจหา string ชื่อใน heap");
+        int shown = 0;
+        walkRW(0x40, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
+            for (size_t off = 0; off < lim && off + 12 <= n && shown < 4; off++) {
+                if (b[off] != 'B' || memcmp(b + off, "ByteProperty", 12) != 0) continue;
+                size_t s0 = off >= 16 ? off - 16 : 0, e0 = std::min(n, off + 32);
+                NSMutableString* hx = [NSMutableString string];
+                for (size_t j = s0; j < e0; j++) [hx appendFormat:@"%02x ", b[j]];
+                L(@"  'ByteProperty' @%p: %@", (void*)(a + off), hx);
+                shown++;
+            }
+        });
+        L(@"  string 'ByteProperty' พบ %d จุด", shown);
+    }
     return false;
 }
 
@@ -638,7 +767,7 @@ static void writeOutputs(const GUA& g, uint64_t stride, const std::vector<Obj>& 
         [s appendFormat:@"  Objects(+0x10) = 0x%lx  Max=%u Num=%u NumChunks=%u\n  FUObjectItem stride = 0x%llx\n",
          (unsigned long)g.objs, g.max, g.num, g.numCh, (unsigned long long)stride];
         [s appendFormat:@"  chunk decode = %s ; item Object* at +0x%x decode = %s\n  chunk = k2 ^ ror64(enc ^ k1, 62), k1@0x%lx k2@0x%lx (static)\n",
-         modeName(g_chunkMode), g_item.off, modeName(g_item.mode), (unsigned long)kKey1Static, (unsigned long)kKey2Static];
+         modeName(g_chunkMode), g_item.off, xfName(g_item.xf).UTF8String, (unsigned long)kKey1Static, (unsigned long)kKey2Static];
         [s appendFormat:@"  chunk key1 = 0x%lx  key2 = 0x%lx (static)\n", (unsigned long)kKey1Static, (unsigned long)kKey2Static];
         if (g_np.ok) {
             [s appendFormat:@"\n[GNames / FNamePool]\n  Blocks[] runtime = 0x%lx\n", (unsigned long)g_np.arrayAddr];
