@@ -657,6 +657,7 @@ static bool tryAdoptBlocks(const BHit& h) {
     return true;
 }
 
+static bool findPoolByNone(void);
 static bool findNamePool(void) {
     g_np = NamePool();
     // ---- 1) โครงสร้าง Blocks[] ใน __DATA ----
@@ -701,6 +702,7 @@ static bool findNamePool(void) {
             return true;
         }
     }
+    if (findPoolByNone()) return true;
     L(@"!! ไม่เจอ GNames — จะออกเป็น N<index> แทนชื่อ (ส่ง log 'block0 raw' ด้านบนมาให้ดู)");
     return false;
 }
@@ -767,6 +769,129 @@ static size_t dumpAllNames(NSString* path) {
 //  3) เขียนไฟล์ผลลัพธ์
 // =====================================================================
 static NSString* docPath(NSString* n) { return [g_docs stringByAppendingPathComponent:n]; }
+
+// =====================================================================
+//  v8) known-plaintext: จับคู่ UObject จริง (จาก heap) กับ FUObjectItem ที่ index เดียวกัน
+//      -> หา stride / คอลัมน์ / สูตรถอดรหัส Object* อัตโนมัติ + ส่งออก ue_pairs.txt ให้วิเคราะห์ต่อ
+// =====================================================================
+static inline uint64_t bswap64v(uint64_t x) { return __builtin_bswap64(x); }
+
+static bool diagItemPairs(const GUA& g, const std::vector<uintptr_t>& chunks, const std::vector<Obj>& objs) {
+    stageBegin(@"วิเคราะห์ FUObjectItem (known-plaintext)");
+    NSMutableString* out = [NSMutableString string];
+    std::vector<const Obj*> good;
+    for (auto& o : objs)
+        if (o.idx < g.num && (o.idx >> 16) < chunks.size() && chunks[o.idx >> 16]) good.push_back(&o);
+    [out appendFormat:@"known UObject pairs = %zu (num=%u)\n", good.size(), g.num];
+    L(@"known-plaintext pairs = %zu", good.size());
+    const uint32_t strides[] = {0x18, 0x28, 0x20, 0x10, 0x30};
+    bool solved = false;
+    for (uint32_t st : strides) {
+        struct P { uint32_t idx; uintptr_t addr; uint64_t w[6]; };
+        std::vector<P> ps;
+        for (auto* o : good) {
+            P p; p.idx = o->idx; p.addr = o->addr; memset(p.w, 0, sizeof p.w);
+            uintptr_t at = chunks[o->idx >> 16] + (uintptr_t)(o->idx & 0xFFFF) * st;
+            uint8_t b[0x30]; memset(b, 0, sizeof b);
+            if (!sr(at, b, st)) continue;
+            memcpy(p.w, b, st);
+            ps.push_back(p);
+        }
+        [out appendFormat:@"\n=== stride 0x%x  (%zu pairs) ===\n", st, ps.size()];
+        for (size_t i = 0; i < ps.size() && i < 60; i++) {
+            [out appendFormat:@"idx=%u obj=0x%lx |", ps[i].idx, (unsigned long)ps[i].addr];
+            for (uint32_t c = 0; c < st / 8; c++) [out appendFormat:@" %016llx", (unsigned long long)ps[i].w[c]];
+            [out appendString:@"\n"];
+        }
+        if (ps.size() < 6) continue;
+        size_t need = std::max<size_t>(5, ps.size() * 6 / 10);
+        // op: 0 xor  1 add(K=T(e)-p)  2 xor idx  3 xor idx*8  4 xor idx*stride
+        for (uint32_t col = 0; col < st / 8 && !solved; col++)
+        for (int bs = 0; bs < 2 && !solved; bs++)
+        for (int rot = 0; rot < 64 && !solved; rot++)
+        for (int op = 0; op < 5 && !solved; op++) {
+            std::unordered_map<uint64_t, int> votes;
+            uint64_t bestK = 0; int bestN = 0;
+            for (auto& p : ps) {
+                uint64_t t = p.w[col]; if (bs) t = bswap64v(t); t = ror64(t, rot);
+                uint64_t K;
+                switch (op) {
+                    case 1: K = t - (uint64_t)p.addr; break;
+                    case 2: K = t ^ (uint64_t)p.addr ^ (uint64_t)p.idx; break;
+                    case 3: K = t ^ (uint64_t)p.addr ^ ((uint64_t)p.idx * 8); break;
+                    case 4: K = t ^ (uint64_t)p.addr ^ ((uint64_t)p.idx * st); break;
+                    default: K = t ^ (uint64_t)p.addr; break;
+                }
+                int c = ++votes[K];
+                if (c > bestN) { bestN = c; bestK = K; }
+            }
+            if ((size_t)bestN >= need) {
+                L(@"*** SOLVED item: stride=0x%x col=%u bswap=%d ror=%d op=%d K=0x%llx votes=%d/%zu",
+                  st, col, bs, rot, op, (unsigned long long)bestK, bestN, ps.size());
+                [out appendFormat:@"\n*** SOLVED stride=0x%x col=%u bswap=%d ror=%d op=%d K=0x%llx votes=%d/%zu\n",
+                    st, col, bs, rot, op, (unsigned long long)bestK, bestN, ps.size()];
+                if (!bs && (op == 0 || op == 1)) {
+                    g_item.stride = st; g_item.off = col * 8; g_item.xf = Xf();
+                    if (op == 0) { g_item.xf.kind = 3; g_item.xf.A = 0; g_item.xf.n = rot; g_item.xf.B = bestK; }
+                    else if (rot == 0) { g_item.xf.kind = 1; g_item.xf.A = bestK; }
+                    else continue;
+                    g_item.score = bestN; g_itemOK = true; solved = true;
+                }
+            }
+        }
+        if (solved) break;
+    }
+    if (!solved) { L(@"item: ยังหาสูตรถอดรหัสไม่ได้ (ดู ue_pairs.txt)"); [out appendString:@"\nnot solved\n"]; }
+    [out writeToFile:docPath(@"ue_pairs.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    return solved;
+}
+
+// หา FNamePool จาก entry "None" (header+string) โดยไม่ต้องมี "ByteProperty" แล้วหา Blocks[] ที่ชี้มาที่ block0
+static bool findPoolByNone(void) {
+    stageBegin(@"สแกน entry 'None' (v8)");
+    std::vector<uintptr_t> cands;
+    walkRW(0x20, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
+        for (size_t off = 0; off + 8 <= n && off < lim; off += 8) {
+            if (b[off + 2] != 'N' || b[off + 3] != 'o' || b[off + 4] != 'n' || b[off + 5] != 'e') continue;
+            uint16_t h = *(const uint16_t*)(b + off);
+            if (h != (4 << 6) && h != (4 << 1)) continue;
+            if (cands.size() < 64) cands.push_back(a + off);
+        }
+    });
+    L(@"None-candidates = %zu", cands.size());
+    uintptr_t best = 0; int bestSc = -1, bestSh = 6;
+    for (size_t i = 0; i < cands.size(); i++) {
+        uint8_t buf[0x600];
+        if (!sr(cands[i], buf, sizeof buf)) continue;
+        uint16_t h = *(uint16_t*)buf; int sh = (h == (4 << 6)) ? 6 : 1;
+        int sc = nameScoreBuf(buf, sizeof buf, sh, 0);
+        if (i < 8) {
+            NSMutableString* hx = [NSMutableString string];
+            for (int j = 0; j < 0x30; j++) [hx appendFormat:@"%02x%@", buf[j], (j % 16 == 15) ? @"\n      " : @" "];
+            L(@"  None@%p score=%d%%\n      %@", (void*)cands[i], sc, hx);
+        }
+        if (sc > bestSc) { bestSc = sc; best = cands[i]; bestSh = sh; }
+    }
+    if (!best || bestSc < 60) { L(@"None: ไม่มี candidate ที่คะแนนพอ (best=%d%%)", bestSc); return false; }
+    L(@"None: ใช้ block0 = %p (score %d%%) -> หา Blocks[] ที่ชี้มา", (void*)best, bestSc);
+    std::vector<uintptr_t> refs;
+    walkRW(0x10, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
+        for (size_t off = 0; off + 8 <= n && off < lim; off += 8)
+            if (*(const uint64_t*)(b + off) == (uint64_t)best && refs.size() < 16) refs.push_back(a + off);
+    });
+    L(@"  referrers = %zu", refs.size());
+    std::vector<uintptr_t> bestBlocks; uintptr_t bestAt = 0;
+    for (uintptr_t r : refs) {
+        std::vector<uintptr_t> bl;
+        for (int k = 0; k < 8192; k++) { uintptr_t v = 0; if (!rd(r + (uintptr_t)k * 8, v) || !isHeap(v)) break; bl.push_back(v); }
+        L(@"  ref @%p (image+0x%lx) consecutive ptrs=%zu", (void*)r, (unsigned long)(r - g_base), bl.size());
+        if (bl.size() > bestBlocks.size()) { bestBlocks = bl; bestAt = r; }
+    }
+    g_np.blocks = bestBlocks.empty() ? std::vector<uintptr_t>(1, best) : bestBlocks;
+    g_np.shift = bestSh; g_np.xk = 0; g_np.arrayAddr = bestAt; g_np.ok = true;
+    L(@"GNames OK (None-scan): %zu blocks", g_np.blocks.size());
+    return true;
+}
 
 static void writeOutputs(const GUA& g, uint64_t stride, const std::vector<Obj>& objs) {
     std::unordered_map<uintptr_t, uint32_t> pos; pos.reserve(objs.size() * 2);
@@ -871,7 +996,7 @@ static void runDump(void) {
         g_slide = _dyld_get_image_vmaddr_slide(0);
         imageRange();
         g_np = NamePool(); g_itemOK = false;
-        L(@"=== UE DUMP v7  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
+        L(@"=== UE DUMP v8  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
 
         GUA g;
         if (!findGUObjectArray(g) || g_cancel) goto finish;
@@ -887,6 +1012,11 @@ static void runDump(void) {
                 if (g_itemOK) L(@"enumerate ได้น้อยผิดปกติ (%zu) -> ใช้ fallback", objs.size());
                 objs.clear();
                 heapScanObjects(g, objs);
+                if (!g_itemOK && !objs.empty() && diagItemPairs(g, chunks, objs)) {   // v8: ได้สูตรจาก known-plaintext
+                    std::vector<Obj> o2; stride = g_item.stride;
+                    enumerateObjects(g, chunks, stride, o2);
+                    if (o2.size() > objs.size()) objs.swap(o2);
+                }
             }
             if (g_cancel || objs.empty()) goto finish;
             for (size_t i = 0; i < objs.size() && i < 6; i++) {   // log ดิบของ object แรก ๆ ไว้ตรวจ offset Name/Class
@@ -917,7 +1047,7 @@ static NSString* fmtT(double s) {
 
 static NSArray<NSURL*>* outputFiles(void) {
     NSMutableArray<NSURL*>* a = [NSMutableArray array];
-    NSArray* names = @[@"ue_offsets.txt", @"ue_classes.txt", @"ue_objects.txt", @"ue_names.txt", @"ue_dump.txt"];
+    NSArray* names = @[@"ue_offsets.txt", @"ue_classes.txt", @"ue_objects.txt", @"ue_names.txt", @"ue_pairs.txt", @"ue_dump.txt"];
     for (NSString* n in names) {
         NSString* p = docPath(n);
         if ([[NSFileManager defaultManager] fileExistsAtPath:p]) [a addObject:[NSURL fileURLWithPath:p]];
