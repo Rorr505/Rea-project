@@ -6,6 +6,7 @@
 #import <mach/mach.h>
 #include <string>
 #include <vector>
+#include <map>
 #include <unordered_map>
 #include <algorithm>
 
@@ -337,6 +338,54 @@ static void findItemArray(const std::unordered_map<uint32_t, uintptr_t>& m, uint
     }
 }
 
+// 诊断: 找 "指向自己" 的对象 (UClass "Class" 的 ClassPrivate 指向自己), 统计出现在哪个偏移, 以此确认 UObject 布局
+static void layoutProbe(uintptr_t imgLo, uintptr_t imgHi) {
+    std::map<int, long> cnt;
+    std::map<int, std::vector<uintptr_t>> samples;
+    long nVt = 0;
+    const vm_size_t STEP = 4u << 20;
+    double total = totalRW(0x1000, 0x40000000), done = 0;
+    vm_address_t addr = 0;
+    while (true) {
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt_ = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt_, &obj) != KERN_SUCCESS) break;
+        bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        if (ok && size >= 0x1000 && size <= (vm_size_t)0x40000000) {
+            std::vector<uint8_t> buf;
+            for (vm_size_t off = 0; off < size; off += STEP) {
+                size_t n = (size_t)std::min<vm_size_t>(STEP + 0x60, size - off);
+                size_t lim = (off + STEP < size) ? (size_t)STEP : n;
+                buf.assign(n, 0);
+                done += std::min<vm_size_t>(STEP, size - off); stageProg(total > 0 ? done / total : 0);
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
+                                      (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
+                for (size_t i = 0; i + 0x48 <= n && i < lim; i += 8) {
+                    uint64_t v = *(uint64_t*)(buf.data() + i);
+                    if (v < imgLo || v >= imgHi || (v & 7)) continue;
+                    nVt++;
+                    uintptr_t self = (uintptr_t)(addr + off + i);
+                    for (int o = 8; o <= 0x40; o += 8) {
+                        if (*(uint64_t*)(buf.data() + i + o) == self) {
+                            cnt[o]++;
+                            if (samples[o].size() < 3) samples[o].push_back(self);
+                        }
+                    }
+                }
+            }
+        }
+        addr += size;
+    }
+    L(@"layoutProbe: objects with image-vtable = %ld", nVt);
+    for (auto& kv : cnt) {
+        L(@"  self-ptr at +0x%x : %ld hits", kv.first, kv.second);
+        if (kv.second <= 40)
+            for (uintptr_t a : samples[kv.first]) hexDump("   smp", a, 0x60);
+    }
+}
+
 static void runDump(void) {
     @autoreleasepool {
         g_base = (uintptr_t)_dyld_get_image_header(0);
@@ -479,11 +528,16 @@ static void runDump(void) {
                 L(@"image range %p - %p", (void*)imgLo, (void*)imgHi);
                 stageBegin(@"สแกนหา UObject ใน heap");
                 objMap = heapScanObjects(imgLo, imgHi, bMx);
-                useMap = !objMap.empty();
+                useMap = objMap.size() >= 10000;
                 if (useMap) {
                     stageBegin(@"ตรวจหา chunk array / คีย์");
                     findItemArray(objMap, e0);
-                } else L(@"!! heapScan 没找到 UObject (vtable 可能不在 image 内)");
+                } else {
+                    L(@"!! heapScan 不可信 (uniqueIdx=%zu): UObject 布局/InternalIndex 假设不成立, 改做布局探测", objMap.size());
+                    objMap.clear();
+                    stageBegin(@"ตรวจโครงสร้าง UObject (layout probe)");
+                    layoutProbe(imgLo, imgHi);
+                }
             }
         }
         L(@"---- OBJECTS ----");
