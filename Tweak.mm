@@ -18,7 +18,29 @@ static void L(NSString* fmt, ...) {
     NSString* s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
     if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
-    if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
+    if (g_out) { @synchronized(g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; } }
+}
+
+
+// ---- 进度 / ETA ----
+static NSString* g_stage = @"เตรียมพร้อม";
+static volatile double g_frac = 0;
+static CFAbsoluteTime g_stageT0 = 0;
+static void stageBegin(NSString* name) {
+    @synchronized([NSNull null]) { g_stage = [name copy]; g_frac = 0; g_stageT0 = CFAbsoluteTimeGetCurrent(); }
+}
+static void stageProg(double f) { g_frac = f < 0 ? 0 : (f > 1 ? 1 : f); }
+static double totalRW(vm_size_t minSize, vm_size_t maxSize) {
+    double t = 0; vm_address_t a = 0;
+    while (true) {
+        vm_size_t sz = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o;
+        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &c, &o) != KERN_SUCCESS) break;
+        if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) && sz >= minSize && sz <= maxSize) t += sz;
+        a += sz;
+    }
+    return t;
 }
 
 static inline bool sr(uintptr_t a, void* d, size_t n) {
@@ -38,6 +60,7 @@ static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride, uint
     std::vector<uintptr_t> res(nChunks, 0);
     std::vector<std::unordered_map<uintptr_t,int>> votes(nChunks);
     long nHeap4 = 0, nDeref = 0, nCons = 0, nRegions = 0;
+    double total = totalRW(0x1000, 0x40000000), done = 0;
     vm_address_t addr = 0;
     while (true) {
         vm_size_t size = 0; vm_region_basic_info_data_64_t info;
@@ -51,6 +74,7 @@ static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride, uint
             for (vm_size_t off = 0; off < size; off += (4u << 20)) {
                 size_t n = (size_t)std::min<vm_size_t>(4u << 20, size - off);
                 buf.assign(n, 0);
+                done += n; stageProg(total > 0 ? done / total : 0);
                 vm_size_t got = 0;
                 if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
                                       (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
@@ -89,9 +113,65 @@ static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride, uint
         for (auto& kv : votes[c]) {
             if (kv.second > best) { best = kv.second; bs = kv.first; }
         }
-        if (best >= 3) { res[c] = bs; L(@"fallback chunk[%u] = %p votes=%d", c, (void*)bs, best); }
+        if (best >= 2000) { res[c] = bs; L(@"fallback chunk[%u] = %p votes=%d", c, (void*)bs, best); }
     }
     return res;
+}
+
+
+static void hexDump(const char* tag, uintptr_t a, size_t n) {
+    std::vector<uint8_t> b(n, 0);
+    if (!sr(a, b.data(), n)) { L(@"%s @%p 不可读", tag, (void*)a); return; }
+    for (size_t o = 0; o < n; o += 0x18) {
+        NSMutableString* hx = [NSMutableString string];
+        for (size_t j = o; j < o + 0x18 && j < n; j++) [hx appendFormat:@"%02x ", b[j]];
+        L(@"%s %p: %@", tag, (void*)(a + o), hx);
+    }
+}
+// 不解引用指针, 只看结构: 以 0x18 为间隔, qword0 非 0 且 +0x14 的 dword 为 0, 找很长的连续段
+static void patternScan(void) {
+    stageBegin(@"สแกนโครงสร้าง (pattern)");
+    double pTotal = totalRW(0x100000, 0x20000000), pDone = 0;
+    struct Run { uintptr_t start; int len; };
+    std::vector<Run> runs;
+    vm_address_t addr = 0;
+    while (true) {
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        bool ok = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
+        if (ok && size >= 0x100000 && size <= (vm_size_t)0x20000000) {
+            pDone += size; stageProg(pTotal > 0 ? pDone / pTotal : 0);
+            std::vector<uint8_t> buf(size, 0);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), addr, size, (vm_address_t)buf.data(), &got) == KERN_SUCCESS) {
+                size_t nq = size / 8;
+                std::vector<int> run(nq + 8, 0);
+                auto cond = [&](size_t q) -> bool {
+                    if (q + 3 >= nq) return false;
+                    uint64_t q0 = *(uint64_t*)(buf.data() + q * 8);
+                    uint32_t pad = *(uint32_t*)(buf.data() + q * 8 + 0x14);
+                    return q0 != 0 && pad == 0;
+                };
+                for (size_t q = nq; q-- > 0; ) {
+                    if (cond(q)) run[q] = 1 + ((q + 3 < nq) ? run[q + 3] : 0);
+                }
+                for (size_t q = 0; q < nq; q++) {
+                    if (run[q] >= 1000 && (q < 3 || run[q - 3] == 0))
+                        runs.push_back({(uintptr_t)addr + q * 8, run[q]});
+                }
+            }
+        }
+        addr += size;
+    }
+    std::sort(runs.begin(), runs.end(), [](const Run& a, const Run& b){ return a.len > b.len; });
+    L(@"patternScan: %zu runs(>=1000)", runs.size());
+    for (size_t i = 0; i < runs.size() && i < 8; i++) {
+        L(@"run#%zu start=%p len=%d", i, (void*)runs[i].start, runs[i].len);
+        hexDump("  it", runs[i].start, 0x18 * 4);
+        hexDump("  it", runs[i].start + 0x18 * 1000, 0x18 * 2);
+    }
 }
 
 static void runDump(void) {
@@ -119,6 +199,7 @@ static void runDump(void) {
           (double)(dEnd - dStart) / 1048576.0);
         if (!dStart || dEnd <= dStart) { L(@"!! no __DATA"); return; }
 
+        stageBegin(@"อ่าน __DATA");
         size_t sz = (size_t)(dEnd - dStart);
         std::vector<uint8_t> buf(sz, 0);
         for (size_t off = 0; off < sz; ) {
@@ -130,14 +211,16 @@ static void runDump(void) {
                 L(@"read fail @+0x%zx", off);
                 break;
             }
-            off += chunk;
+            off += chunk; stageProg((double)off / sz);
         }
 
+        stageBegin(@"หา GUObjectArray");
         std::string best;
         uintptr_t bP = 0, bObjs = 0;
         uint32_t bMx = 0, bNm = 0, bMc = 0, bNc = 0; (void)bMx; (void)bMc;
         int hits = 0;
         for (size_t off = 0; off + 0x38 <= sz; off += 8) {
+            if ((off & 0xFFFF) == 0) stageProg((double)off / sz);
             uintptr_t objs = *(uintptr_t*)(buf.data() + off + 0x10);
             if (!isHeap(objs)) continue;
             uint32_t mx = *(uint32_t*)(buf.data() + off + 0x20);
@@ -164,6 +247,8 @@ static void runDump(void) {
             uint8_t tb[0x20] = {0}; hx = [NSMutableString string];
             if (sr(bObjs, tb, sizeof tb)) { for (int j = 0; j < 0x20; j++) [hx appendFormat:@"%02x ", tb[j]]; L(@"chunk table @%p: %@", (void*)bObjs, hx); }
         }
+        hexDump("pre ", bP - 0x90, 0x90);
+        hexDump("post", bP + 0x38, 0xC0);
         uintptr_t c0 = 0;
         if (!rd(bObjs, c0)) L(@"!! ObjObjects 不可读");
         else {
@@ -225,15 +310,20 @@ static void runDump(void) {
                 L(@"!! chunk 指针无效(疑似加密) -> 启用内存扫描回退");
                 uint64_t tryS[3] = {0x18, 0x10, 0x20};
                 for (int t = 0; t < 3; t++) {
+                    stageBegin([NSString stringWithFormat:@"สแกนหา chunk (stride 0x%llx) %d/3", (unsigned long long)tryS[t], t + 1]);
                     chunks = scanChunks(bNc, tryS[t], bMx);
                     bool any = false; for (auto c : chunks) if (c) any = true;
                     if (any) { stride = tryS[t]; break; }
                 }
+                { bool any = false; for (auto c : chunks) if (c) any = true;
+                  if (!any) { L(@"!! 回退失败: item 指针/InternalIndex 可能也被加密, 改用结构扫描"); patternScan(); } }
             }
         }
         L(@"---- OBJECTS ----");
+        stageBegin(@"ดึง objects");
         for (uint32_t i = 0; i < bNm; i++) {
             uint32_t ci = i >> 16, ii = i & 0xFFFF;
+            if ((i & 0x3FF) == 0) stageProg((double)i / bNm);
             if ((int32_t)ci >= (int32_t)bNc) break;
             uintptr_t chunk = chunks[ci];
             if (!chunk) continue;
@@ -257,6 +347,7 @@ static void runDump(void) {
         L(@"---- CLASS HISTOGRAM ----");
         for (size_t i = 0; i < v.size() && i < 120; i++)
             L(@"  cls=%p  count=%d  sample=%p", (void*)v[i].first, v[i].second, (void*)sample[v[i].first]);
+        stageProg(1);
         L(@"=== DONE ===");
     }
 }
@@ -269,21 +360,116 @@ static UIWindow* keyWin(void) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
-static void showPanel(NSString* text) {
+static NSString* g_path = nil;
+static UITextView* g_tv; static UILabel* g_stageLbl; static UILabel* g_infoLbl; static UIProgressView* g_bar;
+static NSTimer* g_timer; static bool g_done = false; static CFAbsoluteTime g_runT0 = 0;
+static NSUInteger g_lastLen = 0;
+static NSString* g_toast = nil; static CFAbsoluteTime g_toastUntil = 0;
+
+static NSString* fmtT(double s) {
+    if (!isfinite(s) || s < 0) return @"--";
+    int t = (int)(s + 0.5);
+    return t >= 60 ? [NSString stringWithFormat:@"%d นาที %02d วิ", t / 60, t % 60]
+                   : [NSString stringWithFormat:@"%d วิ", t];
+}
+static NSString* logSnapshot(void) { @synchronized(g_out) { return [g_out copy]; } }
+
+static void refreshUI(void) {
+    NSString* stage; double frac, t0;
+    @synchronized([NSNull null]) { stage = g_stage; frac = g_frac; t0 = g_stageT0; }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    double total = now - g_runT0;
+    if (g_done) {
+        g_stageLbl.text = @"เสร็จแล้ว ✓";
+        g_bar.progress = 1;
+        g_infoLbl.text = [NSString stringWithFormat:@"100%%  ·  ใช้เวลาทั้งหมด %@", fmtT(total)];
+    } else {
+        double el = t0 > 0 ? now - t0 : 0;
+        NSString* eta = (frac > 0.02) ? fmtT(el / frac - el) : @"กำลังคำนวณ...";
+        g_stageLbl.text = [NSString stringWithFormat:@"%@  (%d%%)", stage, (int)(frac * 100)];
+        g_bar.progress = (float)frac;
+        g_infoLbl.text = [NSString stringWithFormat:@"ผ่านไป %@  ·  เหลือประมาณ %@ (ขั้นนี้)", fmtT(total), eta];
+    }
+    if (g_toast && now < g_toastUntil) g_infoLbl.text = g_toast;
+    NSString* all = logSnapshot();
+    if (all.length != g_lastLen) {
+        g_lastLen = all.length;
+        NSString* tail = all.length > 20000 ? [all substringFromIndex:all.length - 20000] : all;
+        g_tv.text = tail;
+        if (!g_done) [g_tv scrollRangeToVisible:NSMakeRange(tail.length, 0)];
+    }
+}
+
+static UIButton* mkBtn(NSString* title, void (^act)(void)) {
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    b.backgroundColor = [UIColor colorWithWhite:0.18 alpha:1];
+    b.layer.cornerRadius = 8;
+    [b addAction:[UIAction actionWithHandler:^(UIAction* a) { act(); }] forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+static void showLivePanel(void) {
     UIWindow* w = keyWin();
     if (!w) return;
     UIViewController* vc = [UIViewController new];
     vc.view.backgroundColor = [UIColor blackColor];
-    UITextView* tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
-    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    tv.backgroundColor = [UIColor blackColor];
-    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
-    tv.font = [UIFont fontWithName:@"Menlo" size:9];
-    tv.editable = NO;
-    tv.text = text;
-    [vc.view addSubview:tv];
     vc.modalPresentationStyle = UIModalPresentationFullScreen;
+
+    g_stageLbl = [UILabel new]; g_stageLbl.textColor = UIColor.whiteColor;
+    g_stageLbl.font = [UIFont boldSystemFontOfSize:16]; g_stageLbl.numberOfLines = 2;
+    g_bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    g_bar.progressTintColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    g_bar.trackTintColor = [UIColor colorWithWhite:0.25 alpha:1];
+    g_infoLbl = [UILabel new]; g_infoLbl.textColor = [UIColor lightGrayColor];
+    g_infoLbl.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightRegular];
+    g_infoLbl.numberOfLines = 2;
+
+    __weak UIViewController* wvc = vc;
+    UIButton* copyBtn = mkBtn(@"คัดลอกทั้งหมด", ^{
+        NSString* all = logSnapshot();
+        UIPasteboard.generalPasteboard.string = all;
+        g_toast = [NSString stringWithFormat:@"คัดลอกแล้ว %lu ตัวอักษร ✓", (unsigned long)all.length];
+        g_toastUntil = CFAbsoluteTimeGetCurrent() + 3;
+        refreshUI();
+    });
+    UIButton* shareBtn = mkBtn(@"แชร์ไฟล์", ^{
+        if (!g_path) return;
+        UIActivityViewController* av = [[UIActivityViewController alloc]
+            initWithActivityItems:@[[NSURL fileURLWithPath:g_path]] applicationActivities:nil];
+        av.popoverPresentationController.sourceView = wvc.view;
+        [wvc presentViewController:av animated:YES completion:nil];
+    });
+    UIButton* closeBtn = mkBtn(@"ปิด", ^{
+        [g_timer invalidate]; g_timer = nil;
+        [wvc dismissViewControllerAnimated:YES completion:nil];
+    });
+    UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:@[copyBtn, shareBtn, closeBtn]];
+    row.axis = UILayoutConstraintAxisHorizontal; row.spacing = 8; row.distribution = UIStackViewDistributionFillEqually;
+    [row.heightAnchor constraintEqualToConstant:40].active = YES;
+
+    g_tv = [UITextView new];
+    g_tv.backgroundColor = UIColor.blackColor;
+    g_tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    g_tv.font = [UIFont fontWithName:@"Menlo" size:9];
+    g_tv.editable = NO; g_tv.selectable = YES;   // 长按可选择复制
+    [g_tv setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisVertical];
+
+    UIStackView* st = [[UIStackView alloc] initWithArrangedSubviews:@[g_stageLbl, g_bar, g_infoLbl, row, g_tv]];
+    st.axis = UILayoutConstraintAxisVertical; st.spacing = 8;
+    st.translatesAutoresizingMaskIntoConstraints = NO;
+    [vc.view addSubview:st];
+    UILayoutGuide* g = vc.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [st.topAnchor constraintEqualToAnchor:g.topAnchor constant:8],
+        [st.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-8],
+        [st.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
+        [st.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12]]];
+
     [w.rootViewController presentViewController:vc animated:YES completion:nil];
+    g_timer = [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer* t) { refreshUI(); }];
+    refreshUI();
 }
 
 __attribute__((constructor))
@@ -292,15 +478,22 @@ static void entry(void) {
         g_out = [NSMutableString new];
         NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                             NSUserDomainMask, YES).firstObject;
-        NSString* path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
-        g_fp = fopen(path.UTF8String, "w");
-        L(@"loaded -> %@", path);
+        g_path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
+        g_fp = fopen(g_path.UTF8String, "w");
+        L(@"loaded -> %@", g_path);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            runDump();
-            if (g_fp) { fclose(g_fp); g_fp = NULL; }
-            NSString* head = [g_out length] > 30000 ? [g_out substringToIndex:30000] : g_out;
-            showPanel(head);
+            g_runT0 = CFAbsoluteTimeGetCurrent();
+            showLivePanel();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                runDump();
+                if (g_fp) { fclose(g_fp); g_fp = NULL; }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    g_done = true;
+                    [g_timer invalidate]; g_timer = nil;
+                    g_lastLen = 0; refreshUI();
+                });
+            });
         });
     }
 }
