@@ -93,11 +93,56 @@ static void runDump(void) {
         L(@"candidates = %d", hits);
         if (!bP) { L(@"!! GUObjectArray not found"); return; }
 
+        // ---- 调试: chunk0 和前 4 个 item 的原始字节 ----
+        uintptr_t c0 = 0;
+        if (!rd(bObjs, c0)) L(@"!! ObjObjects 不可读");
+        else {
+            L(@"chunk0 = %p", (void*)c0);
+            for (int k = 0; k < 4; k++) {
+                uint8_t raw[0x30] = {0};
+                if (!sr(c0 + (uintptr_t)k * 0x18, raw, sizeof raw)) {
+                    L(@"  item%d (stride 0x18) 不可读", k);
+                    continue;
+                }
+                NSMutableString* hx = [NSMutableString string];
+                for (int j = 0; j < 0x18; j++) [hx appendFormat:@"%02x ", raw[j]];
+                L(@"  item%d @%p : %@", k, (void*)(c0 + (uintptr_t)k * 0x18), hx);
+            }
+            for (int k = 0; k < 4; k++) {
+                uintptr_t o = 0;
+                if (!rd(c0 + (uintptr_t)k * 0x10, o) || !o) continue;
+                uint8_t b2[0x28] = {0};
+                if (!sr(o, b2, sizeof b2)) continue;
+                NSMutableString* hx = [NSMutableString string];
+                for (int j = 0; j < 0x28; j++) [hx appendFormat:@"%02x ", b2[j]];
+                L(@"  [stride0x10] obj%d = %p : %@", k, (void*)o, hx);
+            }
+        }
+
         // 枚举对象
         std::unordered_map<uintptr_t, int> hist;
         std::unordered_map<uintptr_t, uintptr_t> sample;
         int n = 0;
-        const uint64_t stride = 0x18;
+        // 自动判定 stride: 哪个能让 item 的第一个 qword 落在 image 范围内
+        uint64_t stride = 0x18;
+        {
+            uintptr_t c0t = 0;
+            if (rd(bObjs, c0t) && c0t) {
+                const struct mach_header_64* m0 = (const struct mach_header_64*)_dyld_get_image_header(0);
+                intptr_t sl2 = _dyld_get_image_vmaddr_slide(0);
+                uintptr_t lo = (uintptr_t)(m0->flags ? 0 : 0), hi = 0;
+                lo = (uintptr_t)(0x100000000ULL + (uintptr_t)sl2);
+                hi = lo + 0x20000000ULL;   // 宽松: image 最多 512MB
+                int g18 = 0, g10 = 0;
+                for (int k = 0; k < 8; k++) {
+                    uintptr_t a = 0, b2 = 0;
+                    if (rd(c0t + (uintptr_t)k * 0x18, a) && a && a >= lo && a < hi) g18++;
+                    if (rd(c0t + (uintptr_t)k * 0x10, b2) && b2 && b2 >= lo && b2 < hi) g10++;
+                }
+                if (g18 < g10) stride = 0x10;
+                L(@"stride 判定: g18=%d g10=%d -> 用 0x%llx", g18, g10, (unsigned long long)stride);
+            }
+        }
         L(@"---- OBJECTS ----");
         for (uint32_t i = 0; i < bNm; i++) {
             uint32_t ci = i >> 16, ii = i & 0xFFFF;
@@ -162,7 +207,7 @@ static void entry(void) {
         NSString* path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
         g_fp = fopen(path.UTF8String, "w");
         L(@"loaded -> %@", path);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             runDump();
             if (g_fp) { fclose(g_fp); g_fp = NULL; }
