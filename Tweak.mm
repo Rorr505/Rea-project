@@ -957,8 +957,16 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
 
 - (void)onShare:(UIButton*)sender {
     NSArray* items = @[self.fullText ?: @""];
-    if (self.filePath && [NSFileManager.defaultManager fileExistsAtPath:self.filePath])
-        items = @[[NSURL fileURLWithPath:self.filePath]];
+        if (self.filePath && [NSFileManager.defaultManager fileExistsAtPath:self.filePath]) {
+        NSString* dir = [self.filePath stringByDeletingLastPathComponent];
+        NSMutableArray* urls = [NSMutableArray new];
+        for (NSString* n in @[@"ue_dump.txt", @"ue_known.txt", @"ue_items.txt"]) {
+            NSString* p = [dir stringByAppendingPathComponent:n];
+            if ([NSFileManager.defaultManager fileExistsAtPath:p])
+                [urls addObject:[NSURL fileURLWithPath:p]];
+        }
+        if (urls.count) items = urls;
+    }
     UIActivityViewController* ac = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
     ac.popoverPresentationController.sourceView = sender;
     ac.popoverPresentationController.sourceRect = sender.bounds;
