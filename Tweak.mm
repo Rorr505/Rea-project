@@ -56,8 +56,7 @@ static inline bool isHeap(uintptr_t v) { return v > 0x100000000ULL && (v >> 48) 
 // ---- 回退: chunk 表被加密时, 直接在内存里找 FUObjectItem 数组 ----
 // 特征: 以 stride 排列的连续 item, 其 Object 指针指向的 UObject 的 +0xC InternalIndex 依次 +1
 // 不要求从 index 0 开始 (item0 可能是空的), 用投票反推 chunk 起始地址
-static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride, uint32_t maxElems) {
-    std::vector<uintptr_t> res(nChunks, 0);
+static std::vector<std::unordered_map<uintptr_t,int>> scanVotes(uint32_t nChunks, uint64_t stride, uint32_t maxElems) {
     std::vector<std::unordered_map<uintptr_t,int>> votes(nChunks);
     long nHeap4 = 0, nDeref = 0, nCons = 0, nRegions = 0;
     double total = totalRW(0x1000, 0x40000000), done = 0;
@@ -108,14 +107,48 @@ static std::vector<uintptr_t> scanChunks(uint32_t nChunks, uint64_t stride, uint
     }
     L(@"scan stride 0x%llx: regions=%ld heap4=%ld deref=%ld consecutive=%ld",
       (unsigned long long)stride, nRegions, nHeap4, nDeref, nCons);
-    for (uint32_t c = 0; c < nChunks; c++) {
-        int best = 0; uintptr_t bs = 0;
-        for (auto& kv : votes[c]) {
-            if (kv.second > best) { best = kv.second; bs = kv.first; }
-        }
-        if (best >= 2000) { res[c] = bs; L(@"fallback chunk[%u] = %p votes=%d", c, (void*)bs, best); }
+    return votes;
+}
+
+// 用 chunk 表里被加密的值(e0,e1)和扫描候选互相验证: 同一把 key 下 ADD 或 XOR 关系必须同时成立
+static bool resolveChunks(std::vector<std::unordered_map<uintptr_t,int>>& votes, uint64_t stride,
+                          uintptr_t tbl, uintptr_t e0, uintptr_t e1, uint32_t nChunks,
+                          std::vector<uintptr_t>& out) {
+    typedef std::vector<std::pair<uintptr_t,int>> PV;
+    auto top = [&](uint32_t c, int minV, size_t maxN) {
+        PV v;
+        for (auto& kv : votes[c]) if (kv.second >= minV) v.push_back(kv);
+        std::sort(v.begin(), v.end(), [](const std::pair<uintptr_t,int>& a, const std::pair<uintptr_t,int>& b){ return a.second > b.second; });
+        if (v.size() > maxN) v.resize(maxN);
+        return v;
+    };
+    for (uint32_t c = 0; c < nChunks && c < 2; c++) {
+        PV t = top(c, 3, 5);
+        for (auto& kv : t) L(@"  stride 0x%llx chunk[%u] cand %p votes=%d", (unsigned long long)stride, c, (void*)kv.first, kv.second);
+        if (t.empty()) L(@"  stride 0x%llx chunk[%u] 无候选", (unsigned long long)stride, c);
     }
-    return res;
+    if (nChunks >= 2 && e0 && e1) {
+        PV t0 = top(0, 20, 400), t1 = top(1, 3, 400);
+        for (auto& a : t0) for (auto& b : t1) {
+            int mode = 0; uintptr_t K = 0;
+            if ((uintptr_t)(b.first - a.first) == (uintptr_t)(e1 - e0)) { mode = 1; K = e0 - a.first; }
+            else if ((a.first ^ b.first) == (e0 ^ e1)) { mode = 2; K = e0 ^ a.first; }
+            if (!mode) continue;
+            L(@"!!! KEY FOUND mode=%s K=0x%llx  chunk0=%p chunk1=%p (votes %d / %d)",
+              mode == 1 ? "ADD(enc=real+K)" : "XOR(enc=real^K)", (unsigned long long)K,
+              (void*)a.first, (void*)b.first, a.second, b.second);
+            for (uint32_t c = 0; c < nChunks; c++) {
+                uintptr_t e = 0;
+                if (!rd(tbl + (uintptr_t)c * 8, e)) { out[c] = 0; continue; }
+                out[c] = mode == 1 ? e - K : (e ^ K);
+            }
+            return true;
+        }
+        L(@"  stride 0x%llx: ADD/XOR 关系都不成立", (unsigned long long)stride);
+    }
+    PV t0 = top(0, 30000, 1);
+    if (!t0.empty()) { out[0] = t0[0].first; L(@"  只有 chunk0 高票候选, 直接采用 %p", (void*)out[0]); return true; }
+    return false;
 }
 
 
@@ -308,15 +341,20 @@ static void runDump(void) {
             }
             if (!normal) {
                 L(@"!! chunk 指针无效(疑似加密) -> 启用内存扫描回退");
-                uint64_t tryS[3] = {0x18, 0x10, 0x20};
-                for (int t = 0; t < 3; t++) {
+                uint64_t tryS[3] = {0x10, 0x18, 0x20};
+                uintptr_t e0 = 0, e1 = 0;
+                rd(bObjs, e0); if (bNc >= 2) rd(bObjs + 8, e1);
+                L(@"chunk table enc: e0=%p e1=%p", (void*)e0, (void*)e1);
+                bool resolved = false;
+                for (int t = 0; t < 3 && !resolved; t++) {
                     stageBegin([NSString stringWithFormat:@"สแกนหา chunk (stride 0x%llx) %d/3", (unsigned long long)tryS[t], t + 1]);
-                    chunks = scanChunks(bNc, tryS[t], bMx);
-                    bool any = false; for (auto c : chunks) if (c) any = true;
-                    if (any) { stride = tryS[t]; break; }
+                    auto votes = scanVotes(bNc, tryS[t], bMx);
+                    std::vector<uintptr_t> out(bNc, 0);
+                    if (resolveChunks(votes, tryS[t], bObjs, e0, e1, bNc, out)) {
+                        chunks = out; stride = tryS[t]; resolved = true;
+                    }
                 }
-                { bool any = false; for (auto c : chunks) if (c) any = true;
-                  if (!any) { L(@"!! 回退失败: item 指针/InternalIndex 可能也被加密, 改用结构扫描"); patternScan(); } }
+                if (!resolved) { L(@"!! 回退失败: 改用结构扫描"); patternScan(); }
             }
         }
         L(@"---- OBJECTS ----");
