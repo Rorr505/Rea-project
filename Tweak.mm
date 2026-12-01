@@ -11,6 +11,7 @@
 
 static uintptr_t g_base = 0;
 static uint64_t  g_ptrKey = 0;
+static int       g_ptrShift = -1;
 static FILE* g_fp = NULL;
 static NSMutableString* g_out = nil;
 
@@ -94,66 +95,55 @@ static void runDump(void) {
         L(@"candidates = %d", hits);
         if (!bP) { L(@"!! GUObjectArray not found"); return; }
 
-        // ---- 破解 chunk 指针加密 ----
+        // ---- 破解 chunk 指针加密: 穷举 0x24eee0..0x24eef8 四个 key 的所有组合 ----
         {
-            uint64_t k1 = 0, k2 = 0;
-            bool okK = rd(g_base + 0x62aeee8ULL, k1) && rd(g_base + 0x62aeee0ULL, k2);
-            L(@"PTR-KEY (0x62aeee8/0x62aeee0): k1=0x%llx k2=0x%llx  (%@)",
-              (unsigned long long)k1, (unsigned long long)k2, okK ? @"read ok" : @"read fail");
-            uint64_t enc = 0;
-            if (rd(bObjs, enc)) {
-                L(@"encrypted chunk0 = 0x%llx", (unsigned long long)enc);
-                uint64_t ks[8] = {k1, k2, k1 ^ k2, ~k1, ~k2, ~(k1 ^ k2),
-                                  (uint64_t)bObjs, (uint64_t)(bObjs >> 1)};
-                const char* names[8] = {"k1","k2","k1^k2","~k1","~k2","~(k1^k2)","ObjAddr","Obj>>1"};
-                for (int i = 0; i < 8; i++) {
-                    if (!ks[i]) continue;
-                    uintptr_t r = enc ^ ks[i];
-                    if (isHeap(r)) { L(@"   DECRYPT %s -> chunk0=%p", names[i], (void*)r);
-                                     if (!g_ptrKey) g_ptrKey = ks[i]; }
-                }
-                // 也试把 enc 当成 (chunk0 ^ key) 但 key 未知: 扫描 __DATA 里的 8 字节 key 候选
-                // 约束: 解密结果必须落在 0x114000000..0x120000000 且 8 字节对齐
-                uintptr_t ds = 0, de = 0;
-                {
-                    const struct mach_header_64* m0 = (const struct mach_header_64*)_dyld_get_image_header(0);
-                    intptr_t sl3 = _dyld_get_image_vmaddr_slide(0);
-                    const uint8_t* q = (const uint8_t*)(m0 + 1);
-                    for (uint32_t i = 0; i < m0->ncmds; i++) {
-                        const struct load_command* lc = (const struct load_command*)q;
-                        if (lc->cmd == LC_SEGMENT_64) {
-                            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
-                            if (!strcmp(sg->segname, "__DATA")) {
-                                ds = (uintptr_t)(sg->vmaddr + sl3);
-                                de = ds + (uintptr_t)sg->vmsize;
+            uint64_t kk[4] = {0, 0, 0, 0};
+            if (rd(g_base + 0x62aeee0ULL, kk[0]) && rd(g_base + 0x62aeee8ULL, kk[1]) &&
+                rd(g_base + 0x62aeef0ULL, kk[2]) && rd(g_base + 0x62aeef8ULL, kk[3])) {
+                L(@"keys: [0]=%llx [1]=%llx [2]=%llx [3]=%llx",
+                  (unsigned long long)kk[0], (unsigned long long)kk[1],
+                  (unsigned long long)kk[2], (unsigned long long)kk[3]);
+                uintptr_t enc = 0;
+                if (rd(bObjs, enc)) {
+                    L(@"enc chunk0 = 0x%llx", (unsigned long long)enc);
+                    int hit = 0;
+                    for (int mask = 1; mask < 16 && !hit; mask++) {
+                        uint64_t K = 0;
+                        for (int i = 0; i < 4; i++) if (mask >> i & 1) K ^= kk[i];
+                        uintptr_t r = enc ^ (uintptr_t)K;
+                        if (isHeap(r)) {
+                            L(@"HIT xor mask=%d K=0x%llx -> chunk0=%p", mask,
+                              (unsigned long long)K, (void*)r);
+                            g_ptrKey = K; hit = 1;
+                        }
+                    }
+                    for (int mask = 1; mask < 16 && !hit; mask++) {
+                        uint64_t K = 0;
+                        for (int i = 0; i < 4; i++) if (mask >> i & 1) K ^= kk[i];
+                        int shifts[6] = {2, 62, 1, 63, 3, 61};
+                        for (int q = 0; q < 6 && !hit; q++) {
+                            int sh = shifts[q];
+                            uint64_t rx = (enc << sh) | (enc >> (64 - sh));
+                            uintptr_t r = (uintptr_t)(K ^ rx);
+                            if (isHeap(r)) {
+                                L(@"HIT rot%d mask=%d -> chunk0=%p", sh, mask, (void*)r);
+                                g_ptrKey = K; g_ptrShift = sh; hit = 1;
                             }
                         }
-                        q += lc->cmdsize;
                     }
-                }
-                if (ds) {
-                    std::vector<uint8_t> db((size_t)(de - ds), 0);
-                    size_t got2 = 0;
-                    for (size_t o2 = 0; o2 < db.size(); ) {
-                        size_t ch = std::min<size_t>(1u << 20, db.size() - o2);
-                        vm_size_t g3 = 0;
-                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(ds + o2),
-                                              (vm_size_t)ch, (vm_address_t)(db.data() + o2),
-                                              &g3) != KERN_SUCCESS) break;
-                        o2 += ch; got2 = o2;
-                    }
-                    int found = 0;
-                    for (size_t o2 = 0; o2 + 8 <= got2 && found < 6; o2 += 8) {
-                        uint64_t kk = *(uint64_t*)(db.data() + o2);
-                        uintptr_t r = enc ^ kk;
-                        if (r >= 0x110000000ULL && r < 0x120000000ULL && (r & 7) == 0) {
-                            L(@"   KEY-SCAN hit: __DATA+0x%zx k=0x%llx -> chunk0=%p",
-                              o2, (unsigned long long)kk, (void*)r);
-                            found++;
+                    if (!hit) {
+                        // 打印所有组合的结果, 便于人工判断
+                        for (int mask = 1; mask < 16; mask++) {
+                            uint64_t K = 0;
+                            for (int i = 0; i < 4; i++) if (mask >> i & 1) K ^= kk[i];
+                            L(@"   mask=%2d K=0x%llx -> 0x%llx", mask,
+                              (unsigned long long)K,
+                              (unsigned long long)(enc ^ K));
                         }
                     }
-                    L(@"   key-scan done, found=%d", found);
                 }
+            } else {
+                L(@"!! key 区不可读");
             }
         }
 
@@ -213,7 +203,15 @@ static void runDump(void) {
             if ((int32_t)ci >= (int32_t)bNc) break;
             uintptr_t chunkEnc = 0;
             if (!rd(bObjs + (uintptr_t)ci * 8, chunkEnc) || !chunkEnc) continue;
-            uintptr_t chunk = chunkEnc ^ (uintptr_t)g_ptrKey;
+            uintptr_t chunk;
+            if (g_ptrShift >= 0) {
+                uint64_t rx = (chunkEnc << g_ptrShift) | (chunkEnc >> (64 - g_ptrShift));
+                chunk = (uintptr_t)(g_ptrKey ^ rx);
+            } else if (g_ptrKey) {
+                chunk = chunkEnc ^ (uintptr_t)g_ptrKey;
+            } else {
+                chunk = chunkEnc;
+            }
             if (!isHeap(chunk)) chunk = chunkEnc;              // 万一没加密
             uintptr_t oEnc = 0;
             if (!rd(chunk + (uintptr_t)ii * stride, oEnc) || !oEnc) continue;
@@ -250,21 +248,176 @@ static UIWindow* keyWin(void) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
-static void showPanel(NSString* text) {
+// ======================= UI =======================
+@interface DumpPanelVC : UIViewController
+@property (nonatomic, copy)   NSString* fullText;     // 全文（复制/分享用）
+@property (nonatomic, copy)   NSString* filePath;     // ue_dump.txt
+@property (nonatomic, strong) UITextView* tv;
+@property (nonatomic, strong) UIButton* copyBtn;
+@property (nonatomic, assign) CGFloat fontSize;
+@end
+
+@implementation DumpPanelVC
+
+static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont boldSystemFontOfSize:14];
+    b.titleLabel.adjustsFontSizeToFitWidth = YES;
+    b.titleLabel.minimumScaleFactor = 0.7;
+    b.backgroundColor = bg;
+    b.layer.cornerRadius = 10;
+    [b.heightAnchor constraintEqualToConstant:42].active = YES;
+    [b addTarget:target action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.fontSize = 10;
+    UIColor* bgDark = [UIColor colorWithWhite:0.07 alpha:1];
+    self.view.backgroundColor = bgDark;
+
+    // 顶部标题栏
+    UILabel* title = [UILabel new];
+    title.text = @"UE Dump";
+    title.textColor = UIColor.whiteColor;
+    title.font = [UIFont boldSystemFontOfSize:18];
+
+    UILabel* sub = [UILabel new];
+    sub.text = [NSString stringWithFormat:@"%lu 字符 · 长按文字可选择", (unsigned long)self.fullText.length];
+    sub.textColor = [UIColor colorWithWhite:0.6 alpha:1];
+    sub.font = [UIFont systemFontOfSize:11];
+
+    UIStackView* titles = [[UIStackView alloc] initWithArrangedSubviews:@[title, sub]];
+    titles.axis = UILayoutConstraintAxisVertical;
+    titles.spacing = 2;
+
+    UIButton* close = [UIButton buttonWithType:UIButtonTypeSystem];
+    [close setTitle:@"✕" forState:UIControlStateNormal];
+    [close setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    close.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1];
+    close.layer.cornerRadius = 18;
+    [close.widthAnchor constraintEqualToConstant:36].active = YES;
+    [close.heightAnchor constraintEqualToConstant:36].active = YES;
+    [close addTarget:self action:@selector(onClose) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView* header = [[UIStackView alloc] initWithArrangedSubviews:@[titles, close]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // 第一行按钮：复制(主) + 分享
+    self.copyBtn = makeBtn(@"📋 复制全部", [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1], self, @selector(onCopy));
+    UIButton* share = makeBtn(@"分享/导出", [UIColor colorWithWhite:0.25 alpha:1], self, @selector(onShare:));
+    UIStackView* row1 = [[UIStackView alloc] initWithArrangedSubviews:@[self.copyBtn, share]];
+    row1.axis = UILayoutConstraintAxisHorizontal;
+    row1.spacing = 8;
+    row1.distribution = UIStackViewDistributionFillEqually;
+
+    // 第二行：字号 / 跳转
+    UIColor* gray = [UIColor colorWithWhite:0.18 alpha:1];
+    UIButton* fm = makeBtn(@"A−", gray, self, @selector(onFontMinus));
+    UIButton* fp = makeBtn(@"A+", gray, self, @selector(onFontPlus));
+    UIButton* top = makeBtn(@"⬆︎ 顶部", gray, self, @selector(onTop));
+    UIButton* bot = makeBtn(@"⬇︎ 底部", gray, self, @selector(onBottom));
+    UIStackView* row2 = [[UIStackView alloc] initWithArrangedSubviews:@[fm, fp, top, bot]];
+    row2.axis = UILayoutConstraintAxisHorizontal;
+    row2.spacing = 8;
+    row2.distribution = UIStackViewDistributionFillEqually;
+
+    UIStackView* bar = [[UIStackView alloc] initWithArrangedSubviews:@[header, row1, row2]];
+    bar.axis = UILayoutConstraintAxisVertical;
+    bar.spacing = 8;
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // 文本区
+    self.tv = [UITextView new];
+    self.tv.translatesAutoresizingMaskIntoConstraints = NO;
+    self.tv.backgroundColor = UIColor.blackColor;
+    self.tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    self.tv.font = [UIFont fontWithName:@"Menlo" size:self.fontSize];
+    self.tv.editable = NO;
+    self.tv.selectable = YES;
+    self.tv.layer.cornerRadius = 10;
+    self.tv.textContainerInset = UIEdgeInsetsMake(10, 8, 10, 8);
+    self.tv.alwaysBounceVertical = YES;
+    self.tv.text = [self displayText];
+
+    [self.view addSubview:bar];
+    [self.view addSubview:self.tv];
+    UILayoutGuide* g = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.topAnchor constraintEqualToAnchor:g.topAnchor constant:8],
+        [bar.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
+        [bar.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12],
+        [self.tv.topAnchor constraintEqualToAnchor:bar.bottomAnchor constant:10],
+        [self.tv.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
+        [self.tv.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
+        [self.tv.bottomAnchor constraintEqualToAnchor:g.bottomAnchor constant:-8],
+    ]];
+}
+
+// 屏幕只显示前 30000 字符以保证流畅；复制/分享始终是全文
+- (NSString*)displayText {
+    const NSUInteger kMax = 30000;
+    if (self.fullText.length <= kMax) return self.fullText;
+    NSString* head = [self.fullText substringToIndex:kMax];
+    NSRange nl = [head rangeOfString:@"\n" options:NSBackwardsSearch];
+    if (nl.location != NSNotFound) head = [head substringToIndex:nl.location];
+    return [head stringByAppendingFormat:@"\n\n… 已截断显示（共 %lu 字符）。点「复制全部」或「分享/导出」获取完整内容。",
+            (unsigned long)self.fullText.length];
+}
+
+- (void)onCopy {
+    UIPasteboard.generalPasteboard.string = self.fullText ?: @"";
+    [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeSuccess];
+    NSString* old = @"📋 复制全部";
+    [self.copyBtn setTitle:@"✓ 已复制" forState:UIControlStateNormal];
+    self.copyBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.65 blue:0.3 alpha:1];
+    __weak DumpPanelVC* ws = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [ws.copyBtn setTitle:old forState:UIControlStateNormal];
+        ws.copyBtn.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1];
+    });
+}
+
+- (void)onShare:(UIButton*)sender {
+    NSArray* items = @[self.fullText ?: @""];
+    if (self.filePath && [NSFileManager.defaultManager fileExistsAtPath:self.filePath])
+        items = @[[NSURL fileURLWithPath:self.filePath]];
+    UIActivityViewController* ac = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+    ac.popoverPresentationController.sourceView = sender;
+    ac.popoverPresentationController.sourceRect = sender.bounds;
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)setFont:(CGFloat)s {
+    self.fontSize = MAX(6, MIN(24, s));
+    self.tv.font = [UIFont fontWithName:@"Menlo" size:self.fontSize];
+}
+- (void)onFontMinus { [self setFont:self.fontSize - 1]; }
+- (void)onFontPlus  { [self setFont:self.fontSize + 1]; }
+- (void)onTop    { [self.tv setContentOffset:CGPointMake(0, -self.tv.adjustedContentInset.top) animated:YES]; }
+- (void)onBottom {
+    CGFloat y = MAX(0, self.tv.contentSize.height - self.tv.bounds.size.height + self.tv.adjustedContentInset.bottom);
+    [self.tv setContentOffset:CGPointMake(0, y) animated:YES];
+}
+- (void)onClose { [self dismissViewControllerAnimated:YES completion:nil]; }
+@end
+
+static void showPanel(NSString* fullText, NSString* path) {
     UIWindow* w = keyWin();
     if (!w) return;
-    UIViewController* vc = [UIViewController new];
-    vc.view.backgroundColor = [UIColor blackColor];
-    UITextView* tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
-    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    tv.backgroundColor = [UIColor blackColor];
-    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
-    tv.font = [UIFont fontWithName:@"Menlo" size:9];
-    tv.editable = NO;
-    tv.text = text;
-    [vc.view addSubview:tv];
+    UIViewController* top = w.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    DumpPanelVC* vc = [DumpPanelVC new];
+    vc.fullText = fullText;
+    vc.filePath = path;
     vc.modalPresentationStyle = UIModalPresentationFullScreen;
-    [w.rootViewController presentViewController:vc animated:YES completion:nil];
+    [top presentViewController:vc animated:YES completion:nil];
 }
 
 __attribute__((constructor))
@@ -280,8 +433,7 @@ static void entry(void) {
                        dispatch_get_main_queue(), ^{
             runDump();
             if (g_fp) { fclose(g_fp); g_fp = NULL; }
-            NSString* head = [g_out length] > 30000 ? [g_out substringToIndex:30000] : g_out;
-            showPanel(head);
+            showPanel(g_out, path);
         });
     }
 }
