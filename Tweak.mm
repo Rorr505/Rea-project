@@ -1,4 +1,4 @@
-// dumper.mm — UE5 iOS Dumper v6 (chunk = k2 ^ ror(enc ^ k1, 62); item stride/offset auto-detect)
+// dumper.mm — UE5 iOS Dumper v7 (chunk = k2 ^ ror(enc ^ k1, 62); item stride/offset auto-detect)
 // v6: แก้ scoreItems (false positive -> Object* = 0x108000000 ทุกตัว), หา FNamePool ด้วยโครงสร้าง Blocks[] (ไม่พึ่ง string 'ByteProperty'),
 //     fallback สแกน heap หา UObject, log ดิบของ item / block0 ไว้ตรวจ
 // (based on v2)
@@ -318,75 +318,63 @@ static void detectItemLayout(uintptr_t c0, uint32_t num) {
                 }
         }
     }
-    // ---- B) known-plaintext: ใช้ object จริงจาก heap หา key คงที่ ----
+    // ---- B) v7: stride 0x28, Object* @ +8, obj = ror(e,48) ^ K  (หา K จาก object จริงใน heap แล้ว verify ด้วยการอ่านตรง) ----
     if (best.score < 8) {
-        L(@"stage B: known-plaintext (สแกน heap หา object จริง)");
+        L(@"stage B (v7): หา K ของ item  obj = ror(e,48)^K");
         stageBegin(@"สแกน heap หา object จริง");
         std::unordered_map<uint32_t, std::vector<uintptr_t>> S;
         walkRW(0x40, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
             for (size_t off = 0; off < lim && off + 0x28 <= n; off += 8) {
+                if ((a + off) & 0xF) continue;
                 uint64_t vt = *(const uint64_t*)(b + off);
-                if (vt < g_imgLo || vt >= g_imgHi || (vt & 7)) continue;
+                if (vt < g_imgLo || vt >= g_imgHi) continue;
                 uint32_t idx = *(const uint32_t*)(b + off + 0xC);
-                if (idx >= num) continue;
+                if (idx == 0 || idx >= 256) continue;
                 uint64_t cls = *(const uint64_t*)(b + off + 0x10);
-                if (!isHeap(cls)) continue;
-                uint64_t outer = *(const uint64_t*)(b + off + 0x20);
-                if (outer && !isHeap(outer)) continue;
+                if (!isHeap(cls) || (cls & 0xF)) continue;
                 auto& v = S[idx];
-                if (v.size() < 8) v.push_back(a + off);
+                if (v.size() < 64) v.push_back(a + off);
             }
         });
-        L(@"heap objects: distinct index = %zu", S.size());
-        const int N2 = 512;
-        std::vector<uint8_t> big(0x40 * N2);
-        auto has = [&](uint32_t k, uint64_t d) {
-            auto it = S.find(k); if (it == S.end()) return false;
-            for (uintptr_t x : it->second) if (x == d) return true;
-            return false;
-        };
-        int bestM = 0;
-        for (uint64_t st : strides) {
-            if (g_cancel) break;
-            if (!sr(c0, big.data(), (size_t)(st * N2))) continue;
-            for (uint32_t off = 0; off + 8 <= st; off += 8) {
-                auto E = [&](int k) { return *(const uint64_t*)(big.data() + (size_t)k * st + off); };
-                auto test = [&](const Xf& xf) {
-                    int m = 0, seen = 0;
-                    for (int k = 1; k < N2; k++) {
-                        uint64_t e = E(k); if (!e) continue;
-                        if (S.find(k) == S.end()) continue;
-                        seen++;
-                        if (has(k, xfApply(xf, e))) m++;
-                        else if (seen >= 6 && m < 2) return 0;
-                    }
-                    return m;
-                };
-                int tried = 0;
-                for (int k0 = 1; k0 < N2 && tried < 3; k0++) {
-                    uint64_t e = E(k0);
-                    if (!e || S.find(k0) == S.end()) continue;
-                    tried++;
-                    for (uintptr_t X : S[k0]) {
-                        Xf cands[3 + 63];
-                        int nc = 0;
-                        cands[nc].kind = 0; cands[nc++].A = e ^ X;
-                        cands[nc].kind = 1; cands[nc++].A = e - X;
-                        cands[nc].kind = 2; cands[nc++].A = e + X;
-                        for (int n = 1; n < 64; n++) { cands[nc].kind = 3; cands[nc].n = n; cands[nc].A = 0; cands[nc++].B = ror64(e, n) ^ X; }
-                        for (int ci = 0; ci < nc; ci++) {
-                            int m = test(cands[ci]);
-                            if (m > bestM) {
-                                bestM = m;
-                                if (m >= 16) {
-                                    best.stride = st; best.off = off; best.xf = cands[ci]; best.score = 1000 + m;
-                                    L(@"  cand B: stride=0x%llx off=+0x%x %@ matches=%d", (unsigned long long)st, off, xfName(cands[ci]), m);
-                                }
-                            }
+        L(@"  heap candidates (idx<256): distinct index = %zu", S.size());
+        std::vector<uint8_t> raw(0x28 * 256);
+        if (sr(c0, raw.data(), raw.size())) {
+            auto E = [&](int k) { return *(uint64_t*)(raw.data() + (size_t)k * 0x28 + 8); };
+            auto verify = [&](uint64_t K) {
+                int m = 0, seen = 0;
+                for (int k = 1; k < 256; k++) {
+                    uint64_t e = E(k); if (!e) continue;
+                    seen++;
+                    uint64_t o = ror64(e, 48) ^ K;
+                    bool ok = false;
+                    if (isHeap(o) && !(o & 0xF)) {
+                        uint8_t h[0x14];
+                        if (sr((uintptr_t)o, h, sizeof h)) {
+                            uint64_t vt = *(uint64_t*)h;
+                            ok = vt >= g_imgLo && vt < g_imgHi && *(uint32_t*)(h + 0xC) == (uint32_t)k;
                         }
+                    }
+                    if (ok) m++;
+                    else if (seen >= 8 && m < 3) return 0;
+                }
+                return m;
+            };
+            bool found = false;
+            for (int k0 = 1; k0 < 256 && !found && !g_cancel; k0++) {
+                uint64_t e = E(k0);
+                if (!e || !S.count(k0)) continue;
+                for (uintptr_t X : S[k0]) {
+                    uint64_t K = ror64(e, 48) ^ X;
+                    int m = verify(K);
+                    if (m >= 20) {
+                        best.stride = 0x28; best.off = 8; best.score = 1000 + m;
+                        best.xf.kind = 3; best.xf.n = 48; best.xf.A = 0; best.xf.B = K;
+                        L(@"!!! ITEM KEY K=0x%llx matches=%d (obj = ror(e,48)^K)", (unsigned long long)K, m);
+                        found = true; break;
                     }
                 }
             }
+            if (!found) L(@"  stage B (v7): ไม่เจอ K");
         }
     }
     g_itemOK = best.score >= 8;
@@ -659,6 +647,12 @@ static bool tryAdoptBlocks(const BHit& h) {
     }
     L(@"  Blocks[] @%p (image+0x%lx) k=%d  name-score=%d%% shift=%d xor=0x%02x", (void*)h.at, (unsigned long)(h.at - g_base), h.k, bestSc, bestSh, bestK);
     if (bestSc < 75) return false;
+    {   // v7: กัน false positive — block0 ที่ถอดแล้วต้องมี "None" หรือ "ByteProperty"
+        std::vector<uint8_t> d(buf, buf + sizeof buf);
+        if (bestK) for (auto& c : d) c ^= (uint8_t)bestK;
+        bool hasName = memmem(d.data(), d.size(), "None", 4) || memmem(d.data(), d.size(), "ByteProperty", 12);
+        if (!hasName) { L(@"  ข้าม: block0 ไม่มี None/ByteProperty"); return false; }
+    }
     g_np.blocks = blocks; g_np.shift = bestSh; g_np.xk = (uint8_t)bestK; g_np.arrayAddr = h.at; g_np.ok = true;
     return true;
 }
@@ -877,7 +871,7 @@ static void runDump(void) {
         g_slide = _dyld_get_image_vmaddr_slide(0);
         imageRange();
         g_np = NamePool(); g_itemOK = false;
-        L(@"=== UE DUMP v6  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
+        L(@"=== UE DUMP v7  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
 
         GUA g;
         if (!findGUObjectArray(g) || g_cancel) goto finish;
