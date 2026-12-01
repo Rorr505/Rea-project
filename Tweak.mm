@@ -1,3 +1,4 @@
+// dumper.mm v4 (= v3 + dumpReaderCode: 导出读取 Objects 的机器码以离线还原解密)
 // dumper.mm v3
 // 相对 v2 的关键修正:
 //  1) findCfg 的 calls 上限把搜索截断在 __DATA 段首 ~507 字节(覆盖率 0.015%), 现改为“高位约束先剪枝 + 全段扫描”
@@ -708,6 +709,82 @@ static void dumpObjects(const Cand& bc, const Cfg& cfg) {
     L(@"=== DONE ===");
 }
 
+
+// ======================= v4: 定位"读取 GUObjectArray.Objects"的代码 =======================
+// 目的: 解密算法/密钥在游戏自己的取对象代码里. 导出该处机器码 + 窗口内所有 ADRP 全局量的当前值,
+//       离线即可读出解密过程 (写入 ue_dump.txt, 不需要任何猜测).
+static bool adrpTarget(uint32_t w, uintptr_t pc, uintptr_t& page, uint32_t& rdg) {
+    if ((w & 0x9F000000) != 0x90000000) return false;
+    rdg = w & 31;
+    int64_t imm = (int64_t)((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3));
+    if (imm & 0x100000) imm |= ~(int64_t)0x1FFFFF;
+    page = (uintptr_t)((int64_t)(pc & ~(uintptr_t)0xFFF) + (imm << 12));
+    return true;
+}
+// ADRP 之后 8 条内, 同寄存器的 ADD / LDR(x,w) 算出的完整地址
+static bool followAddr(const uint32_t* ins, size_t i0, size_t n, uint32_t rdg, uintptr_t page,
+                       uintptr_t& addr, int& kind) {
+    for (size_t j = i0 + 1; j <= i0 + 8 && j < n; j++) {
+        uint32_t w = ins[j];
+        if (((w >> 5) & 31) != rdg) continue;
+        if ((w & 0xFF800000) == 0x91000000) {                                   // ADD Xd, Xn, #imm
+            uint32_t im = (w >> 10) & 0xFFF; if ((w >> 22) & 1) im <<= 12;
+            addr = page + im; kind = 0; return true;
+        }
+        if ((w & 0xFFC00000) == 0xF9400000) { addr = page + (((w >> 10) & 0xFFF) << 3); kind = 1; return true; } // LDR Xt
+        if ((w & 0xFFC00000) == 0xB9400000) { addr = page + (((w >> 10) & 0xFFF) << 2); kind = 2; return true; } // LDR Wt
+    }
+    return false;
+}
+static void dumpReaderCode(uintptr_t sBase) {
+    setStatus(@"🔬 หาโค้ดที่อ่าน GUObjectArray");
+    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+    uintptr_t tl = 0, th = 0;
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+            if (strcmp(sg->segname, "__TEXT") == 0) { tl = (uintptr_t)(sg->vmaddr + g_slide); th = tl + (uintptr_t)sg->vmsize; }
+        }
+        p += lc->cmdsize;
+    }
+    if (!tl) { L(@"dumpReaderCode: no __TEXT"); return; }
+    const uint32_t* ins = (const uint32_t*)tl;
+    size_t n = (th - tl) / 4;
+    uintptr_t page = sBase & ~(uintptr_t)0xFFF, lo = sBase, hi = sBase + 0x38;
+    int shown = 0, total = 0; uintptr_t lastPc = 0;
+    LF(@"==== XREF: code reading GUObjectArray @%p (static 0x%lx, RVA 0x%lx) ====",
+       (void*)sBase, (unsigned long)(sBase - g_slide), (unsigned long)(sBase - g_base));
+    for (size_t i = 8; i + 64 < n && shown < 10; i++) {
+        if ((i & 0xFFFFF) == 0) setStatus([NSString stringWithFormat:@"🔬 สแกนโค้ด %d%%", (int)(i * 100 / n)]);
+        uintptr_t pc = tl + i * 4, pg = 0, a = 0; uint32_t rdg = 0; int kind = 0;
+        if (!adrpTarget(ins[i], pc, pg, rdg) || pg != page) continue;
+        if (!followAddr(ins, i, n, rdg, pg, a, kind) || a < lo || a >= hi) continue;
+        total++;
+        if (lastPc && pc - lastPc < 0x200) continue;
+        lastPc = pc; shown++;
+        LF(@"-- xref#%d pc=%p (static 0x%lx, RVA 0x%lx)  struct+0x%lx  via %s",
+           shown, (void*)pc, (unsigned long)(pc - g_slide), (unsigned long)(pc - g_base),
+           (unsigned long)(a - sBase), kind == 0 ? "ADD" : "LDR");
+        for (int r = -8; r < 56; r += 4)
+            LF(@"   %p: %08x %08x %08x %08x", (void*)(pc + r * 4),
+               ins[i + r], ins[i + r + 1], ins[i + r + 2], ins[i + r + 3]);
+        for (int k = -8; k < 56; k++) {
+            uintptr_t pg2 = 0, a2 = 0; uint32_t rd2 = 0; int k2 = 0;
+            if (!adrpTarget(ins[i + k], tl + (i + k) * 4, pg2, rd2)) continue;
+            if (!followAddr(ins, i + k, n, rd2, pg2, a2, k2)) continue;
+            if ((a2 >= lo && a2 < hi) || !inImg(a2)) continue;
+            uint64_t vm8 = 0, v0 = 0, vp8 = 0;
+            rd(a2 - 8, vm8); rd(a2, v0); rd(a2 + 8, vp8);
+            LF(@"   glob@%+d static=0x%lx RVA=0x%lx  [-8]=0x%016llx [0]=0x%016llx [+8]=0x%016llx",
+               k, (unsigned long)(a2 - g_slide), (unsigned long)(a2 - g_base),
+               (unsigned long long)vm8, (unsigned long long)v0, (unsigned long long)vp8);
+        }
+    }
+    L(@"XREF: เจอ %d จุด แสดง %d (รายละเอียดอยู่ใน ue_dump.txt)", total, shown);
+}
+
 // ---------------- 主流程 ----------------
 static void runDump(void) {
     @autoreleasepool {
@@ -775,6 +852,7 @@ static void runDump(void) {
               (unsigned)(enc0 >> 48));
             L(@"   结论: 纯 XOR 时 key 高 16 位必为 0x%04x; 若段内不存在该 qword,", (unsigned)(enc0 >> 48));
             L(@"         key 由代码运行时算出(与 base/slide 之类拼装), 需静态定位。");
+            dumpReaderCode(bc.addr);
             L(@"-- Objs[] 原始 qword (MaxChunks=%u) --", bc.mc);
             for (uint32_t i = 0; i < std::max<uint32_t>(bc.mc, 4) && i < 8; i++) {
                 uint64_t qv = 0;
@@ -957,16 +1035,8 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
 
 - (void)onShare:(UIButton*)sender {
     NSArray* items = @[self.fullText ?: @""];
-        if (self.filePath && [NSFileManager.defaultManager fileExistsAtPath:self.filePath]) {
-        NSString* dir = [self.filePath stringByDeletingLastPathComponent];
-        NSMutableArray* urls = [NSMutableArray new];
-        for (NSString* n in @[@"ue_dump.txt", @"ue_known.txt", @"ue_items.txt"]) {
-            NSString* p = [dir stringByAppendingPathComponent:n];
-            if ([NSFileManager.defaultManager fileExistsAtPath:p])
-                [urls addObject:[NSURL fileURLWithPath:p]];
-        }
-        if (urls.count) items = urls;
-    }
+    if (self.filePath && [NSFileManager.defaultManager fileExistsAtPath:self.filePath])
+        items = @[[NSURL fileURLWithPath:self.filePath]];
     UIActivityViewController* ac = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
     ac.popoverPresentationController.sourceView = sender;
     ac.popoverPresentationController.sourceRect = sender.bounds;
