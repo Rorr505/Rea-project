@@ -1,4 +1,6 @@
-// dumper.mm — UE5 iOS Dumper v5 (chunk = k2 ^ ror(enc ^ k1, 62); item stride/offset auto-detect)
+// dumper.mm — UE5 iOS Dumper v6 (chunk = k2 ^ ror(enc ^ k1, 62); item stride/offset auto-detect)
+// v6: แก้ scoreItems (false positive -> Object* = 0x108000000 ทุกตัว), หา FNamePool ด้วยโครงสร้าง Blocks[] (ไม่พึ่ง string 'ByteProperty'),
+//     fallback สแกน heap หา UObject, log ดิบของ item / block0 ไว้ตรวจ
 // (based on v2)
 // - หา GUObjectArray อัตโนมัติใน __DATA (ไม่ hard-code offset ของ array)
 // - ถอดรหัส chunk: ปกติ -> คีย์ XOR ที่รู้ -> (fallback) โหวตหาคีย์เอง
@@ -263,6 +265,7 @@ static NSString* xfName(const Xf& x) {
 }
 struct ItemLayout { uint64_t stride = 0x18; uint32_t off = 0; Xf xf; int score = -1; };
 static ItemLayout g_item;
+static bool g_itemOK = false;
 
 static int scoreItems(const uint8_t* b, uint64_t st, uint32_t off, const Xf& xf, int N) {
     int sc = 0;
@@ -275,8 +278,8 @@ static int scoreItems(const uint8_t* b, uint64_t st, uint32_t off, const Xf& xf,
         if (!sr((uintptr_t)o, h, sizeof h)) continue;
         uintptr_t vt = *(uintptr_t*)h;
         if (vt < g_imgLo || vt >= g_imgHi) continue;
-        sc += 1;
-        if (*(uint32_t*)(h + kOffIndex) == (uint32_t)k) sc += 4;
+        // v6: นับเฉพาะ item ที่ Index (+0xC) ตรงกับลำดับจริง — กัน false positive ที่ decode ได้ pointer ซ้ำ ๆ ใน image
+        if (*(uint32_t*)(h + kOffIndex) == (uint32_t)k) sc += 1;
     }
     return sc;
 }
@@ -386,8 +389,9 @@ static void detectItemLayout(uintptr_t c0, uint32_t num) {
             }
         }
     }
-    if (best.score < 8) {
-        L(@"!! ไม่เจอ layout ของ item (best score=%d) — ส่ง log (raw items ด้านบน) มาให้ดู", best.score);
+    g_itemOK = best.score >= 8;
+    if (!g_itemOK) {
+        L(@"!! ไม่เจอ layout ของ item (best score=%d) -> จะใช้ fallback สแกน heap หา UObject", best.score);
         best = ItemLayout();
     }
     g_item = best;
@@ -538,10 +542,46 @@ static void enumerateObjects(const GUA& g, const std::vector<uintptr_t>& chunks,
     L(@"objects = %zu", objs.size());
 }
 
+// fallback: ถ้าถอดรหัส FUObjectItem ไม่ได้ -> สแกน heap หา UObject ตรง ๆ
+// เงื่อนไข: vtable อยู่ใน image, Index(+0xC) < Num, Class(+0x10) เป็น pointer ที่ชี้ไปยัง UObject อีกตัวที่เจอด้วย
+static void heapScanObjects(const GUA& g, std::vector<Obj>& objs) {
+    stageBegin(@"สแกน heap หา UObject (fallback)");
+    std::vector<Obj> cs; cs.reserve(1 << 20);
+    walkRW(0x40, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
+        for (size_t off = 0; off < lim && off + 0x28 <= n; off += 8) {
+            if ((a + off) & 0xF) continue;
+            uint64_t vt = *(const uint64_t*)(b + off);
+            if (vt < g_imgLo || vt >= g_imgHi || (vt & 7)) continue;
+            uint32_t idx = *(const uint32_t*)(b + off + kOffIndex);
+            if (idx >= g.num) continue;
+            uint64_t cls = *(const uint64_t*)(b + off + kOffClass);
+            if (!isHeap(cls) || (cls & 0xF)) continue;
+            uint64_t outer = *(const uint64_t*)(b + off + kOffOuter);
+            if (outer && (!isHeap(outer) || (outer & 0xF))) continue;
+            if (cs.size() >= 2500000) return;
+            Obj o; o.idx = idx; o.addr = a + off; o.cls = (uintptr_t)cls; o.outer = (uintptr_t)outer;
+            o.nameIdx = *(const uint32_t*)(b + off + kOffName); o.nameNum = *(const uint32_t*)(b + off + kOffName + 4);
+            cs.push_back(o);
+        }
+    });
+    L(@"  heap candidates = %zu", cs.size());
+    std::unordered_map<uintptr_t, char> addrs; addrs.reserve(cs.size() * 2);
+    for (auto& o : cs) addrs[o.addr] = 1;
+    std::vector<char> seen(g.num, 0);
+    for (auto& o : cs) {
+        if (!addrs.count(o.cls)) continue;      // class ต้องเป็น UObject ที่เจอด้วย
+        if (seen[o.idx]) continue;
+        seen[o.idx] = 1;
+        objs.push_back(o);
+    }
+    std::sort(objs.begin(), objs.end(), [](const Obj& x, const Obj& y) { return x.idx < y.idx; });
+    L(@"objects (heap fallback) = %zu", objs.size());
+}
+
 // =====================================================================
 //  2) FNamePool (GNames)
 // =====================================================================
-struct NamePool { std::vector<uintptr_t> blocks; int shift = 6; uintptr_t arrayAddr = 0; bool ok = false; };
+struct NamePool { std::vector<uintptr_t> blocks; int shift = 6; uintptr_t arrayAddr = 0; bool ok = false; uint8_t xk = 0; };
 static NamePool g_np;
 
 // block0 ขึ้นต้นด้วย entry "None" ตามด้วย "ByteProperty" เสมอ
@@ -555,45 +595,101 @@ static bool sigAt(uintptr_t blk, int& shift) {
     return false;
 }
 
+// ให้คะแนน (%) ว่า 24 entry แรกของ block หน้าตาเป็นชื่อปกติไหม (header len + ASCII) — xk = คีย์ XOR ต่อไบต์ (0 = ไม่เข้ารหัส)
+static int nameScoreBuf(const uint8_t* buf, size_t n, int shift, uint8_t xk) {
+    size_t off = 0; int good = 0, tot = 0;
+    while (off + 2 <= n && tot < 24) {
+        uint16_t h = (uint16_t)((buf[off] ^ xk) | ((buf[off + 1] ^ xk) << 8));
+        uint32_t len = h >> shift; bool wide = h & 1;
+        if (!len || len > 200) break;
+        size_t bytes = (size_t)len * (wide ? 2 : 1);
+        if (off + 2 + bytes > n) break;
+        bool ok = true;
+        if (!wide) for (uint32_t j = 0; j < len; j++) { uint8_t c = buf[off + 2 + j] ^ xk; if (c < 0x20 || c > 0x7e) { ok = false; break; } }
+        tot++; if (ok) good++;
+        off += (2 + bytes + 1) & ~(size_t)1;
+    }
+    return tot >= 8 ? good * 100 / tot : -1;
+}
+
+struct BHit { uintptr_t at; int k; bool exact; };
+
+// หา FNameEntryAllocator::Blocks[8192] จาก "โครงสร้าง" — ไม่ต้องรู้เนื้อชื่อ:
+//   [u32 CurrentBlock][u32 CurrentByteCursor][ptr Blocks[0..k-1]][0 0 0 ...]   (k = CurrentBlock+1)
+static void scanBlocksArray(uintptr_t a, const uint8_t* b, size_t n, size_t lim, std::vector<BHit>& hits) {
+    for (size_t off = 8; off < lim && off + 16 <= n; off += 8) {
+        uint64_t q0 = *(const uint64_t*)(b + off), q1 = *(const uint64_t*)(b + off + 8);
+        if (!isHeap(q0) || !isHeap(q1) || (q0 & 0xF) || (q1 & 0xF)) continue;
+        size_t k = 0;
+        while (k < 8192 && off + (k + 1) * 8 <= n && isHeap(*(const uint64_t*)(b + off + k * 8)) && !((*(const uint64_t*)(b + off + k * 8)) & 0xF)) k++;
+        if (k < 2 || k >= 8192) continue;
+        if (off + (k + 16) * 8 > n) continue;
+        bool zeros = true;
+        for (size_t z = 0; z < 16; z++) if (*(const uint64_t*)(b + off + (k + z) * 8)) { zeros = false; break; }
+        if (!zeros) continue;
+        uint32_t cur = *(const uint32_t*)(b + off - 8), cursor = *(const uint32_t*)(b + off - 4);
+        if (cursor > 0x20000 || (cur != k - 1 && cur != k)) continue;     // ตัด sub-run / ข้อมูลมั่ว
+        if (hits.size() < 64) { BHit h = {a + off, (int)k, cur == k - 1}; hits.push_back(h); }
+        off += (k - 1) * 8;
+    }
+}
+
+static bool tryAdoptBlocks(const BHit& h) {
+    std::vector<uintptr_t> blocks;
+    for (int k = 0; k < h.k; k++) { uintptr_t v = 0; if (!rd(h.at + (uintptr_t)k * 8, v) || !isHeap(v)) break; blocks.push_back(v); }
+    if (blocks.size() < 2) return false;
+    uint8_t buf[0x600];
+    if (!sr(blocks[0], buf, sizeof buf)) { L(@"  block0 %p อ่านไม่ได้", (void*)blocks[0]); return false; }
+    {   // log ดิบ ไว้ตรวจ
+        NSMutableString* hx = [NSMutableString string];
+        for (int j = 0; j < 0x60; j++) [hx appendFormat:@"%02x%@", buf[j], (j % 16 == 15) ? @"\n      " : @" "];
+        L(@"  block0 @%p raw:\n      %@", (void*)blocks[0], hx);
+    }
+    int bestSc = -1, bestSh = 6, bestK = 0;
+    const int shifts[2] = {6, 1};
+    for (int si = 0; si < 2; si++) {
+        int sc = nameScoreBuf(buf, sizeof buf, shifts[si], 0);
+        if (sc > bestSc) { bestSc = sc; bestSh = shifts[si]; bestK = 0; }
+    }
+    if (bestSc < 75) {   // ลองคีย์ XOR ต่อไบต์ (เกมที่เข้ารหัสชื่อแบบง่าย ๆ)
+        for (int xk = 1; xk < 256; xk++) for (int si = 0; si < 2; si++) {
+            int sc = nameScoreBuf(buf, sizeof buf, shifts[si], (uint8_t)xk);
+            if (sc > bestSc) { bestSc = sc; bestSh = shifts[si]; bestK = xk; }
+        }
+    }
+    L(@"  Blocks[] @%p (image+0x%lx) k=%d  name-score=%d%% shift=%d xor=0x%02x", (void*)h.at, (unsigned long)(h.at - g_base), h.k, bestSc, bestSh, bestK);
+    if (bestSc < 75) return false;
+    g_np.blocks = blocks; g_np.shift = bestSh; g_np.xk = (uint8_t)bestK; g_np.arrayAddr = h.at; g_np.ok = true;
+    return true;
+}
+
 static bool findNamePool(void) {
-    stageBegin(@"หา GNames (FNamePool)");
-    std::vector<Range> segs; dataSegments(segs);
-    g_wDone = 0; g_wTotal = 0;
-    for (auto& s : segs) g_wTotal += (double)(s.second - s.first);
-    struct Hit { uintptr_t at, blk; int shift; };
-    std::vector<Hit> hits;
-    for (auto& s : segs) {
-        uintptr_t lastQ = 0;
-        walkRange(s.first, s.second, 0, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
-            for (size_t off = 0; off + 8 <= n && off < lim; off += 8) {
-                uintptr_t q = *(const uintptr_t*)(b + off);
-                if (!isHeap(q) || q == lastQ || (q & 0xF)) continue;
-                lastQ = q;
-                int sh = 0;
-                if (sigAt(q, sh) && hits.size() < 32) { Hit h = {a + off, q, sh}; hits.push_back(h); }
-            }
-        });
+    g_np = NamePool();
+    // ---- 1) โครงสร้าง Blocks[] ใน __DATA ----
+    stageBegin(@"หา GNames (โครงสร้าง Blocks[] ใน __DATA)");
+    std::vector<BHit> hits;
+    {
+        std::vector<Range> segs; dataSegments(segs);
+        g_wDone = 0; g_wTotal = 0;
+        for (auto& s : segs) g_wTotal += (double)(s.second - s.first);
+        for (auto& s : segs)
+            walkRange(s.first, s.second, 0x11000, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) { scanBlocksArray(a, b, n, lim, hits); });
     }
-    if (!hits.empty()) {
-        int best = -1; size_t bi = 0;
-        for (size_t i = 0; i < hits.size(); i++) {
-            int c = 0;
-            for (int k = 0; k < 8192; k++) { uintptr_t v = 0; if (!rd(hits[i].at + (uintptr_t)k * 8, v) || !isHeap(v)) break; c++; }
-            L(@"GNames cand: Blocks[] @%p (image+0x%lx) block0=%p followers=%d", (void*)hits[i].at, (unsigned long)(hits[i].at - g_base), (void*)hits[i].blk, c);
-            if (c > best) { best = c; bi = i; }
-        }
-        g_np.arrayAddr = hits[bi].at; g_np.shift = hits[bi].shift;
-        for (int k = 0; k < 8192; k++) {
-            uintptr_t v = 0;
-            if (!rd(hits[bi].at + (uintptr_t)k * 8, v) || !isHeap(v)) break;
-            g_np.blocks.push_back(v);
-        }
-        g_np.ok = true;
-        L(@"GNames OK: %zu blocks, header shift=%d", g_np.blocks.size(), g_np.shift);
-        return true;
-    }
-    // fallback: หา block0 ใน heap (ได้เฉพาะชื่อ index < 65536)
-    L(@"GNames: ไม่เจอ Blocks[] ใน __DATA -> สแกน heap หา block0");
+    L(@"GNames: Blocks[] candidates ใน __DATA = %zu", hits.size());
+    std::sort(hits.begin(), hits.end(), [](const BHit& x, const BHit& y) { return x.exact != y.exact ? x.exact : x.k > y.k; });
+    for (auto& h : hits) if (tryAdoptBlocks(h)) { L(@"GNames OK (__DATA): %zu blocks", g_np.blocks.size()); return true; }
+
+    // ---- 2) โครงสร้างเดียวกันใน heap (กรณี FNamePool ถูก new บน heap) ----
+    L(@"GNames: ลองสแกน heap หา Blocks[]");
+    stageBegin(@"สแกน heap หา Blocks[] ของ FNamePool");
+    hits.clear();
+    walkRW(0x11000, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) { scanBlocksArray(a, b, n, lim, hits); });
+    L(@"GNames: Blocks[] candidates ใน heap = %zu", hits.size());
+    std::sort(hits.begin(), hits.end(), [](const BHit& x, const BHit& y) { return x.exact != y.exact ? x.exact : x.k > y.k; });
+    for (size_t i = 0; i < hits.size() && i < 16; i++) if (tryAdoptBlocks(hits[i])) { L(@"GNames OK (heap): %zu blocks", g_np.blocks.size()); return true; }
+
+    // ---- 3) วิธีเดิม: หา block0 จาก "None"+"ByteProperty" (ได้เฉพาะ block 0) ----
+    L(@"GNames: ไม่เจอโครงสร้าง -> สแกน heap หา block0 จาก string");
     stageBegin(@"สแกน heap หา FNamePool block0");
     std::vector<uintptr_t> cands;
     walkRW(0x20, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
@@ -611,22 +707,7 @@ static bool findNamePool(void) {
             return true;
         }
     }
-    L(@"!! ไม่เจอ GNames — จะออกเป็น N<index> แทนชื่อ");
-    {
-        stageBegin(@"ตรวจหา string ชื่อใน heap");
-        int shown = 0;
-        walkRW(0x40, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
-            for (size_t off = 0; off < lim && off + 12 <= n && shown < 4; off++) {
-                if (b[off] != 'B' || memcmp(b + off, "ByteProperty", 12) != 0) continue;
-                size_t s0 = off >= 16 ? off - 16 : 0, e0 = std::min(n, off + 32);
-                NSMutableString* hx = [NSMutableString string];
-                for (size_t j = s0; j < e0; j++) [hx appendFormat:@"%02x ", b[j]];
-                L(@"  'ByteProperty' @%p: %@", (void*)(a + off), hx);
-                shown++;
-            }
-        });
-        L(@"  string 'ByteProperty' พบ %d จุด", shown);
-    }
+    L(@"!! ไม่เจอ GNames — จะออกเป็น N<index> แทนชื่อ (ส่ง log 'block0 raw' ด้านบนมาให้ดู)");
     return false;
 }
 
@@ -637,18 +718,21 @@ static bool readName(uint32_t idx, std::string& out) {
     uintptr_t a = g_np.blocks[b] + (uintptr_t)o * 2;
     uint16_t h = 0;
     if (!rd(a, h)) return false;
+    if (g_np.xk) h ^= (uint16_t)(g_np.xk | (g_np.xk << 8));
     bool wide = h & 1;
     uint32_t len = h >> g_np.shift;
     if (len == 0 || len > 1024) return false;
     if (wide) {
         std::vector<uint16_t> w(len);
         if (!sr(a + 2, w.data(), (size_t)len * 2)) return false;
+        if (g_np.xk) for (auto& x : w) x ^= (uint16_t)(g_np.xk | (g_np.xk << 8));
         NSString* ns = [[NSString alloc] initWithCharacters:(const unichar*)w.data() length:len];
         const char* u = ns.UTF8String;
         out = u ? u : "";
     } else {
         out.assign(len, 0);
         if (!sr(a + 2, &out[0], len)) return false;
+        if (g_np.xk) for (auto& c : out) c ^= (char)g_np.xk;
     }
     return true;
 }
@@ -662,6 +746,7 @@ static size_t dumpAllNames(NSString* path) {
     for (size_t b = 0; b < g_np.blocks.size() && !g_cancel; b++) {
         stageProg((double)b / g_np.blocks.size());
         if (!g_np.blocks[b] || !sr(g_np.blocks[b], buf.data(), BS)) continue;
+        if (g_np.xk) for (auto& c : buf) c ^= g_np.xk;
         size_t off = 0;
         while (off + 2 <= BS) {
             uint16_t h = *(uint16_t*)(buf.data() + off);
@@ -775,6 +860,7 @@ static void writeOutputs(const GUA& g, uint64_t stride, const std::vector<Obj>& 
                 [s appendFormat:@"  RVA = 0x%lx   (IDA/Ghidra = 0x%lx)\n", (unsigned long)(g_np.arrayAddr - g_base), (unsigned long)(g_np.arrayAddr - g_slide)];
             [s appendFormat:@"  blocks = %zu   entry header len shift = %d\n  stride = 2, BlockOffsetBits = 16\n", g_np.blocks.size(), g_np.shift];
         } else [s appendString:@"\n[GNames] not found\n"];
+        if (g_np.ok && g_np.xk) [s appendFormat:@"  name bytes XOR key = 0x%02x\n", g_np.xk];
         [s appendFormat:@"\n[UObject offsets]\n  Index=0x%x Class=0x%x Name=0x%x Outer=0x%x\n", kOffIndex, kOffClass, kOffName, kOffOuter];
         [s writeToFile:docPath(@"ue_offsets.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
         L(@"%@", s);
@@ -790,8 +876,8 @@ static void runDump(void) {
         g_base = (uintptr_t)_dyld_get_image_header(0);
         g_slide = _dyld_get_image_vmaddr_slide(0);
         imageRange();
-        g_np = NamePool();
-        L(@"=== UE DUMP v2  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
+        g_np = NamePool(); g_itemOK = false;
+        L(@"=== UE DUMP v6  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
 
         GUA g;
         if (!findGUObjectArray(g) || g_cancel) goto finish;
@@ -802,8 +888,20 @@ static void runDump(void) {
             findNamePool();
             if (g_cancel) goto finish;
             std::vector<Obj> objs;
-            enumerateObjects(g, chunks, stride, objs);
+            if (g_itemOK) enumerateObjects(g, chunks, stride, objs);
+            if (!g_itemOK || objs.size() < 100) {
+                if (g_itemOK) L(@"enumerate ได้น้อยผิดปกติ (%zu) -> ใช้ fallback", objs.size());
+                objs.clear();
+                heapScanObjects(g, objs);
+            }
             if (g_cancel || objs.empty()) goto finish;
+            for (size_t i = 0; i < objs.size() && i < 6; i++) {   // log ดิบของ object แรก ๆ ไว้ตรวจ offset Name/Class
+                uint8_t hb[0x28];
+                if (!sr(objs[i].addr, hb, sizeof hb)) continue;
+                NSMutableString* hx = [NSMutableString string];
+                for (int j = 0; j < 0x28; j++) [hx appendFormat:@"%02x%s", hb[j], (j % 8 == 7) ? " " : ""];
+                L(@"obj[%u] @%p: %@", objs[i].idx, (void*)objs[i].addr, hx);
+            }
             writeOutputs(g, stride, objs);
         }
     finish:
