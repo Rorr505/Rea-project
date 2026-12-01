@@ -319,7 +319,7 @@ static void setStatus(NSString* s) {
 @property (nonatomic, copy)   NSString* fullText;     // 全文（复制/分享用）
 @property (nonatomic, copy)   NSString* filePath;     // ue_dump.txt
 @property (nonatomic, strong) UITextView* tv;
-@property (nonatomic, strong) UIButton* copyBtn;
+@property (nonatomic, strong) UIButton* btnCopy;
 @property (nonatomic, assign) CGFloat fontSize;
 @end
 
@@ -376,9 +376,9 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
     header.translatesAutoresizingMaskIntoConstraints = NO;
 
     // 第一行按钮：复制(主) + 分享
-    self.copyBtn = makeBtn(@"📋 复制全部", [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1], self, @selector(onCopy));
+    self.btnCopy = makeBtn(@"📋 复制全部", [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1], self, @selector(onCopy));
     UIButton* share = makeBtn(@"分享/导出", [UIColor colorWithWhite:0.25 alpha:1], self, @selector(onShare:));
-    UIStackView* row1 = [[UIStackView alloc] initWithArrangedSubviews:@[self.copyBtn, share]];
+    UIStackView* row1 = [[UIStackView alloc] initWithArrangedSubviews:@[self.btnCopy, share]];
     row1.axis = UILayoutConstraintAxisHorizontal;
     row1.spacing = 8;
     row1.distribution = UIStackViewDistributionFillEqually;
@@ -441,12 +441,12 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
     UIPasteboard.generalPasteboard.string = self.fullText ?: @"";
     [[UINotificationFeedbackGenerator new] notificationOccurred:UINotificationFeedbackTypeSuccess];
     NSString* old = @"📋 复制全部";
-    [self.copyBtn setTitle:@"✓ 已复制" forState:UIControlStateNormal];
-    self.copyBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.65 blue:0.3 alpha:1];
+    [self.btnCopy setTitle:@"✓ 已复制" forState:UIControlStateNormal];
+    self.btnCopy.backgroundColor = [UIColor colorWithRed:0.15 green:0.65 blue:0.3 alpha:1];
     __weak DumpPanelVC* ws = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [ws.copyBtn setTitle:old forState:UIControlStateNormal];
-        ws.copyBtn.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1];
+        [ws.btnCopy setTitle:old forState:UIControlStateNormal];
+        ws.btnCopy.backgroundColor = [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1];
     });
 }
 
