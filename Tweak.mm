@@ -457,6 +457,62 @@ static std::vector<KeyHit> tryKeys(uint64_t e0, uint64_t e1, uintptr_t imgLo, ui
     return hits;
 }
 
+// ---- 找到游戏自己读取 GUObjectArray.Objects 的代码, dump 出来看解密过程 ----
+static void textXrefs(uintptr_t target) {
+    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    uintptr_t tl = 0, th = 0;
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+            if (strcmp(sg->segname, "__TEXT") == 0) { tl = (uintptr_t)(sg->vmaddr + slide); th = tl + (uintptr_t)sg->vmsize; }
+        }
+        p += lc->cmdsize;
+    }
+    if (!tl) { L(@"textXrefs: 没找到 __TEXT"); return; }
+    const uint32_t* ins = (const uint32_t*)tl;
+    size_t n = (th - tl) / 4;
+    uintptr_t page = target & ~(uintptr_t)0xFFF;
+    uintptr_t want = target + 0x10;           // Objects 指针 (chunk 表)
+    int shown = 0, total = 0;
+    stageBegin(@"หาโค้ดที่อ่าน GUObjectArray");
+    for (size_t i = 0; i + 40 < n && shown < 6; i++) {
+        if ((i & 0xFFFFF) == 0) stageProg((double)i / n);
+        uint32_t w = ins[i];
+        if ((w & 0x9F000000) != 0x90000000) continue;           // ADRP
+        uint32_t rdreg = w & 31;
+        int64_t imm = (int64_t)(((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3));
+        if (imm & 0x100000) imm |= ~(int64_t)0x1FFFFF;
+        uintptr_t pc = tl + i * 4;
+        uintptr_t tp = (uintptr_t)(((int64_t)(pc & ~(uintptr_t)0xFFF)) + (imm << 12));
+        if (tp != page) continue;
+        for (int j = 1; j <= 6; j++) {
+            uint32_t w2 = ins[i + j];
+            uintptr_t a = 0; bool hit = false;
+            if ((w2 & 0xFF800000) == 0x91000000 && ((w2 >> 5) & 31) == rdreg) {   // ADD Xd, Xn, #imm
+                uint32_t im = (w2 >> 10) & 0xFFF; if ((w2 >> 22) & 1) im <<= 12;
+                a = page + im; hit = true;
+            } else if ((w2 & 0xFFC00000) == 0xF9400000 && ((w2 >> 5) & 31) == rdreg) { // LDR Xt, [Xn, #imm]
+                a = page + (((w2 >> 10) & 0xFFF) << 3); hit = true;
+            }
+            if (hit && a == want) {
+                total++;
+                L(@"xref#%d  code@%p (image+0x%lx)  accesses Objects(+0x10)", shown, (void*)pc, (unsigned long)(pc - (uintptr_t)mh));
+                for (int r = -4; r < 32; r += 6) {
+                    NSMutableString* hx = [NSMutableString string];
+                    for (int c = 0; c < 6 && r + c < 32; c++) [hx appendFormat:@"%08x ", ins[i + r + c]];
+                    L(@"   %@", hx);
+                }
+                shown++;
+                break;
+            }
+        }
+    }
+    L(@"textXrefs: 命中 %d 处 (最多显示 6)", total);
+}
+
 static void runDump(void) {
     @autoreleasepool {
         g_base = (uintptr_t)_dyld_get_image_header(0);
@@ -604,7 +660,8 @@ static void runDump(void) {
                     kh = tryKeys(e0, e1, imgLo, imgHi, true);
                 }
                 if (kh.empty()) {
-                    L(@"!! 没找到 key (XOR/ADD/SUB 全局值假设不成立) -> 需要看解密代码");
+                    L(@"!! 没找到 key (XOR/ADD/SUB 全局值假设不成立) -> dump 解密代码");
+                    textXrefs(bP);
                 } else {
                     std::sort(kh.begin(), kh.end(), [](const KeyHit& a, const KeyHit& b){ return a.score > b.score; });
                     KeyHit h = kh[0];
