@@ -1,21 +1,32 @@
-// dumper.mm v2 — 在 __DATA 段内扫描 GUObjectArray（后台线程 / 自动找 key / 自动判定 stride）
+// dumper.mm v3
+// 相对 v2 的关键修正:
+//  1) findCfg 的 calls 上限把搜索截断在 __DATA 段首 ~507 字节(覆盖率 0.015%), 现改为“高位约束先剪枝 + 全段扫描”
+//  2) 只扫 __DATA, 漏掉 __DATA_CONST / __DATA_DIRTY / __TEXT,__const —— 现代 UE 把 key 常量放只读段
+//  3) 算法空间只有 XOR / rotl-XOR, 补 ADD / SUB / 全 64 位 rotl / rotr / 取反 / XOR slide
+//  4) scoreCfg 逐项 vm_read 太慢, 改成 chunk 一次批量读 + 两阶段 early-exit(才敢全段穷举)
+//  5) 解密失败时新增兜底: 堆内 vtable 聚类扫描 + 加密 chunk 形态定位, 直接产出类表
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
+#import <mach/mach_vm.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <algorithm>
+#include <functional>
+#include <string.h>
+#include <stdio.h>
 
 static uintptr_t g_base = 0, g_imgLo = 0, g_imgHi = 0;
-static FILE* g_fp = NULL;
+static intptr_t  g_slide = 0;
+static FILE*     g_fp = NULL;
 static NSMutableString* g_out = nil;
 
-static void setStatus(NSString* s);   // 屏幕顶部进度条（定义在 UI 部分）
+static void setStatus(NSString* s);
 
-// L: 文件 + 屏幕(可复制)   LF: 只写文件（量大的内容）
 static void emit(NSString* s, bool screen) {
     if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
     if (screen && g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
@@ -23,92 +34,288 @@ static void emit(NSString* s, bool screen) {
 #define L(...)  emit([NSString stringWithFormat:__VA_ARGS__], true)
 #define LF(...) emit([NSString stringWithFormat:__VA_ARGS__], false)
 
+// ---------------- 基础读取 ----------------
 static inline bool sr(uintptr_t a, void* d, size_t n) {
-    if (!a || a < 0x100000000ULL || (a >> 48) != 0) return false;
+    if (!a || a < 0x100000000ULL) return false;
+    if ((a >> 48) != 0 && (a >> 48) != 0xFFFF) return false;
     vm_size_t got = 0;
     return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n,
                              (vm_address_t)d, &got) == KERN_SUCCESS && got == (vm_size_t)n;
 }
 template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, sizeof(T)); }
-static inline bool isHeap(uintptr_t v) { return v > 0x100000000ULL && (v >> 48) == 0 && (v & 7) == 0; }
-static inline bool inImg(uintptr_t v)  { return v >= g_imgLo && v < g_imgHi; }
 
-// ---------------- 指针解密 ----------------
-struct Cfg { uint64_t key = 0; int shift = -1; int objMode = 0; uint64_t stride = 0x18; int score = -1; };
-
-static inline uintptr_t decPtr(uintptr_t enc, uint64_t key, int shift) {
-    if (shift >= 0) {
-        uint64_t rx = ((uint64_t)enc << shift) | ((uint64_t)enc >> (64 - shift));
-        return (uintptr_t)(key ^ rx);
-    }
-    return (uintptr_t)((uint64_t)enc ^ key);
+// 堆指针: 允许 0x0000_xxxx 与 0xffff_xxxx 两种 iOS 用户态布局
+static inline bool isHeap(uintptr_t v) {
+    if (v < 0x100000000ULL || (v & 7)) return false;
+    uintptr_t hi = v >> 48;
+    return hi == 0 || hi == 0xFFFF;
 }
-// objMode: 0=不加密  1=只 XOR key  2=与 chunk 指针同一算法
-static inline uintptr_t decObj(uintptr_t enc, const Cfg& c) {
-    if (c.objMode == 1) return (uintptr_t)((uint64_t)enc ^ c.key);
-    if (c.objMode == 2) return decPtr(enc, c.key, c.shift);
-    return enc;
-}
+static inline bool inImg(uintptr_t v) { return v >= g_imgLo && v < g_imgHi; }
 
-// 用「解出来的 object 真的像 UObject」来打分：vtable 在镜像内 + Class 指针在堆上
-static int scoreCfg(uintptr_t objs, const Cfg& c) {
-    uintptr_t enc0 = 0;
-    if (!rd(objs, enc0) || !enc0) return -1;
-    uintptr_t chunk = decPtr(enc0, c.key, c.shift);
-    if (!isHeap(chunk)) return -1;
-    int good = 0, seen = 0;
-    for (uint32_t i = 0; i < 256 && seen < 64; i++) {
-        uintptr_t oEnc = 0;
-        if (!rd(chunk + (uintptr_t)i * c.stride, oEnc)) break;
-        if (!oEnc) continue;
-        seen++;
-        uintptr_t o = decObj(oEnc, c), vt = 0, cls = 0;
-        if (!isHeap(o)) continue;
-        if (!rd(o, vt) || !inImg(vt)) continue;
-        if (!rd(o + 0x10, cls) || !isHeap(cls)) continue;
-        good++;
-    }
-    return (seen >= 8 && good * 5 >= seen * 4) ? good : -1;
-}
+// ---------------- 段收集 ----------------
+struct Seg { uintptr_t a; size_t sz; char nm[20]; };
+static std::vector<Seg> g_segs;
 
-// 在 __DATA 里穷举 key：任意 4 个相邻 qword 的 XOR 组合 × 6 种 rotate / 纯 XOR
-static bool findCfg(uintptr_t objs, const std::vector<uint8_t>& buf, uintptr_t hintKeys, Cfg& best) {
-    uintptr_t enc0 = 0;
-    if (!rd(objs, enc0) || !enc0) return false;
-    best = Cfg();
-    int calls = 0;
-    const int shifts[7] = {-1, 2, 62, 1, 63, 3, 61};
-    auto tryKey = [&](uint64_t K, int shift) {
-        if (!isHeap(decPtr(enc0, K, shift))) return;
-        for (uint64_t st : {(uint64_t)0x18, (uint64_t)0x10})
-            for (int om = 0; om < 3; om++) {
-                if (calls++ > 40000) return;
-                Cfg c; c.key = K; c.shift = shift; c.objMode = om; c.stride = st;
-                int sc = scoreCfg(objs, c);
-                if (sc > best.score) { c.score = sc; best = c; }
+static size_t readSeg(const Seg& s, std::vector<uint8_t>& buf) {
+    buf.assign(s.sz, 0);
+    size_t bad = 0;
+    for (size_t off = 0; off < s.sz; ) {
+        size_t chunk = std::min<size_t>(1u << 20, s.sz - off);
+        vm_size_t got = 0;
+        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(s.a + off), (vm_size_t)chunk,
+                              (vm_address_t)(buf.data() + off), &got) != KERN_SUCCESS) {
+            for (size_t p = 0; p < chunk; p += 0x4000) {
+                size_t m = std::min<size_t>(0x4000, chunk - p);
+                vm_size_t g2 = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(s.a + off + p), (vm_size_t)m,
+                                      (vm_address_t)(buf.data() + off + p), &g2) != KERN_SUCCESS) {
+                    memset(buf.data() + off + p, 0, m);
+                    bad++;
+                }
             }
-    };
-    tryKey(0, -1);                                    // 本来就没加密
-    auto tryWindow = [&](const uint64_t* q) {
-        for (int mask = 1; mask < 16; mask++) {
-            uint64_t K = 0;
-            for (int i = 0; i < 4; i++) if (mask >> i & 1) K ^= q[i];
-            if (!K) continue;
-            for (int si = 0; si < 7; si++) tryKey(K, shifts[si]);
         }
-    };
-    size_t n = buf.size() / 8;
-    const uint64_t* q = (const uint64_t*)buf.data();
-    for (size_t i = 0; i + 4 <= n && calls <= 40000; i++) tryWindow(q + i);
-    if (hintKeys) {                                   // 可选: 旧版本已知 key 位置当作额外提示
-        uint64_t kk[4];
-        if (rd(hintKeys, kk[0]) && rd(hintKeys + 8, kk[1]) && rd(hintKeys + 16, kk[2]) && rd(hintKeys + 24, kk[3]))
-            tryWindow(kk);
+        off += chunk;
+    }
+    return bad;
+}
+
+static void collectSegs(const struct mach_header_64* mh, intptr_t slide) {
+    g_segs.clear();
+    g_imgLo = UINTPTR_MAX; g_imgHi = 0;
+    const uint8_t* p = (const uint8_t*)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command* lc = (const struct load_command*)p;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+            if (strcmp(sg->segname, "__PAGEZERO") != 0 && sg->vmsize) {
+                g_imgLo = std::min<uintptr_t>(g_imgLo, (uintptr_t)(sg->vmaddr + slide));
+                g_imgHi = std::max<uintptr_t>(g_imgHi, (uintptr_t)(sg->vmaddr + slide + sg->vmsize));
+            }
+            uintptr_t sa = (uintptr_t)(sg->vmaddr + slide);
+            if (strncmp(sg->segname, "__DATA", 6) == 0 && sg->vmsize) {
+                Seg s; s.a = sa; s.sz = (size_t)sg->vmsize;
+                snprintf(s.nm, sizeof s.nm, "%.16s", sg->segname);
+                g_segs.push_back(s);
+            } else if (strcmp(sg->segname, "__TEXT") == 0 && sg->nsects) {
+                const struct section_64* sc = (const struct section_64*)((const uint8_t*)sg + sizeof(*sg));
+                for (uint32_t j = 0; j < sg->nsects; j++, sc++) {
+                    if (!strcmp(sc->sectname, "__const") || !strcmp(sc->sectname, "__cstring")) {
+                        if (!sc->size) continue;
+                        Seg s; s.a = (uintptr_t)(sc->addr + slide); s.sz = (size_t)sc->size;
+                        snprintf(s.nm, sizeof s.nm, "TEXT,%.13s", sc->sectname);
+                        g_segs.push_back(s);
+                    }
+                }
+            }
+        }
+        p += lc->cmdsize;
+    }
+}
+
+// ---------------- 解密算法族 ----------------
+enum { A_PLAIN = 0, A_XOR, A_ADD, A_SUB, A_ROTL, A_ROTR, A_NOT };
+static const char* algoName(int a) {
+    switch (a) {
+        case A_PLAIN: return "plain";
+        case A_XOR:   return "xor";
+        case A_ADD:   return "add(enc-key)";
+        case A_SUB:   return "sub(key-enc)";
+        case A_ROTL:  return "rotl(enc)^key";
+        case A_ROTR:  return "rotr(enc)^key";
+        case A_NOT:   return "~enc^key";
+    }
+    return "?";
+}
+static inline uint64_t rot64l(uint64_t x, int n) { n &= 63; return n ? ((x << n) | (x >> (64 - n))) : x; }
+static inline uint64_t rot64r(uint64_t x, int n) { n &= 63; return n ? ((x >> n) | (x << (64 - n))) : x; }
+
+struct Cfg {
+    uint64_t key = 0;
+    int algo = A_XOR;
+    int shift = 0;
+    int objMode = 0;      // 0=对象指针同一算法 1=对象指针仅 XOR key 2=对象指针 XOR okey 3=对象指针不加密
+    uint64_t okey = 0;
+    uint64_t stride = 0x18;
+    int probe = 64;
+    int score = -1;
+};
+
+static inline uintptr_t decode(uintptr_t e, const Cfg& c) {
+    uint64_t k = c.key, r = (uint64_t)e;
+    switch (c.algo) {
+        case A_PLAIN: r = (uint64_t)e;            break;
+        case A_XOR:   r = (uint64_t)e ^ k;        break;
+        case A_ADD:   r = (uint64_t)e - k;        break;
+        case A_SUB:   r = k - (uint64_t)e;        break;
+        case A_ROTL:  r = rot64l((uint64_t)e, c.shift) ^ k; break;
+        case A_ROTR:  r = rot64r((uint64_t)e, c.shift) ^ k; break;
+        case A_NOT:   r = (~(uint64_t)e) ^ k;     break;
+    }
+    return (uintptr_t)r;
+}
+static inline uintptr_t decObj(uint64_t e, const Cfg& c) {
+    switch (c.objMode) {
+        case 0: return decode((uintptr_t)e, c);
+        case 1: return (uintptr_t)(e ^ c.key);
+        case 2: return (uintptr_t)(e ^ c.okey);
+        case 3: return (uintptr_t)e;
+    }
+    return (uintptr_t)e;
+}
+
+// ---------------- 打分 ----------------
+// 分两阶段: 先 12 项(便宜), 通过再看 64 项, 否则全段穷举会慢到不可用
+static int scoreOnce(uintptr_t objs, const Cfg& c, int cnt) {
+    uint64_t enc0 = 0;
+    if (!rd(objs, enc0) || !enc0) return -1;
+    uintptr_t chunk = decode(enc0, c);
+    if (!isHeap(chunk)) return -1;
+    std::vector<uint8_t> cb((size_t)cnt * c.stride);
+    if (!sr(chunk, cb.data(), cb.size())) return -1;
+    int good = 0, seen = 0;
+    for (int i = 0; i < cnt; i++) {
+        uint64_t e = *(const uint64_t*)(cb.data() + (size_t)i * c.stride);
+        if (!e) continue;
+        seen++;
+        uintptr_t o = decObj(e, c);
+        if (!isHeap(o)) continue;
+        uint8_t b[0x28];
+        if (!sr(o, b, sizeof b)) continue;
+        uintptr_t vt = *(const uintptr_t*)b;
+        if (!inImg(vt)) continue;
+        good++;
+        uintptr_t cls = *(const uintptr_t*)(b + 0x10);
+        if (isHeap(cls)) good++;
+    }
+    if (seen < 4) return -1;                 // chunk 前几项允许有空槽, 但至少 4 个可用
+    if (cnt < c.probe) {
+        // 早期阶段: 平均分 < 1.25 直接放弃
+        if (good * 4 < seen * 5) return -1;
+        return 0;   // 通过早期, 交给完整阶段
+    }
+    if (seen < 8) return -1;                 // 完整阶段要求更多有效项, 压掉巧合
+    return (good * 4 >= seen * 5) ? good : -1;
+}
+
+static int scoreCfg(uintptr_t objs, const Cfg& c) {
+    int s = scoreOnce(objs, c, 12);
+    if (s < 0) return -1;
+    return scoreOnce(objs, c, c.probe);
+}
+
+static bool tryCfg(uintptr_t objs, uint64_t K, int algo, int shift, Cfg& best, long& nv) {
+    static const uint64_t strides[2] = {0x18, 0x10};
+    for (int om = 0; om < 4; om++) {
+        for (int si = 0; si < 2; si++) {
+            Cfg c;
+            c.key = K; c.algo = algo; c.shift = shift;
+            c.objMode = om; c.okey = K; c.stride = strides[si]; c.probe = 64;
+            nv++;
+            int sc = scoreCfg(objs, c);
+            if (sc > best.score) { c.score = sc; best = c; }
+        }
     }
     return best.score >= 0;
 }
 
-// ---------------- 扫描 GUObjectArray 候选 ----------------
+// ---------------- key 搜索 ----------------
+// 关键剪枝: 解出的 chunk 指针高 16 位必须为 0 (或 0xFFFF), 而 key 是段内常量,
+// 于是 K 的高 16 位被 enc0 的目标高位唯一约束 —— 只需检查高位匹配的那个 qword,
+// 全段扫描从“不可能完成”变成毫秒级。
+static bool findCfg(uintptr_t objs, uintptr_t hintKeys, Cfg& best) {
+    uint64_t enc0 = 0;
+    if (!rd(objs, enc0) || !enc0) return false;
+    best = Cfg(); best.score = -1;
+    long nv = 0;
+    uint16_t hi = (uint16_t)(enc0 >> 48);
+
+    tryCfg(objs, 0, A_PLAIN, 0, best, nv);
+    if (best.score >= 0) { L(@"  cfg: 未加密 (plain)"); return true; }
+
+    std::unordered_set<uint16_t> want;
+    std::unordered_map<uint16_t, std::vector<int>> rotL, rotR;
+    want.insert(hi); want.insert((uint16_t)(hi - 1)); want.insert((uint16_t)(hi + 1));
+    for (int n = 1; n < 64; n++) {
+        uint16_t a = (uint16_t)(rot64l(enc0, n) >> 48);
+        uint16_t b = (uint16_t)(rot64r(enc0, n) >> 48);
+        rotL[a].push_back(n); rotR[b].push_back(n);
+        want.insert(a); want.insert(b);
+    }
+    // 0xFFFF 布局的另一半
+    uint64_t enc0f = enc0 ^ 0xFFFF000000000000ULL;
+    want.insert((uint16_t)(enc0f >> 48));
+
+    auto feed = [&](uint64_t v) {
+        if (!v) return;
+        uint16_t h = (uint16_t)(v >> 48);
+        auto it = rotL.find(h);
+        if (it != rotL.end()) for (int n : it->second) tryCfg(objs, v, A_ROTL, n, best, nv);
+        auto it2 = rotR.find(h);
+        if (it2 != rotR.end()) for (int n : it2->second) tryCfg(objs, v, A_ROTR, n, best, nv);
+        if (h == hi || h == (uint16_t)(hi - 1) || h == (uint16_t)(hi + 1)) {
+            tryCfg(objs, v, A_XOR, 0, best, nv);
+            tryCfg(objs, v, A_ADD, 0, best, nv);
+            tryCfg(objs, v, A_SUB, 0, best, nv);
+            tryCfg(objs, ~v, A_XOR, 0, best, nv);
+        }
+    };
+
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    long hits = 0;
+    std::vector<uint64_t> reported;
+    for (size_t si = 0; si < g_segs.size(); si++) {
+        const Seg& s = g_segs[si];
+        if (s.sz > ((size_t)64 << 20)) {                 // 超大只读段跳过, 免得一次性吃掉几十 MB
+            L(@"  skip seg %s (%.0f MB)", s.nm, (double)s.sz / 1048576.0);
+            continue;
+        }
+        setStatus([NSString stringWithFormat:@"🔑 搜 key %zu/%zu  %s", si + 1, g_segs.size(), s.nm]);
+        std::vector<uint8_t> b;
+        readSeg(s, b);
+        size_t n = b.size() / 8;
+        const uint64_t* q = (const uint64_t*)(b.size() >= 8 ? b.data() : nullptr);
+        if (!q || n < 4) continue;
+        for (size_t i = 0; i < n; i++) {
+            uint64_t v = q[i];
+            if (!v) continue;
+            uint16_t h = (uint16_t)(v >> 48);
+            bool maybe = want.count(h) || want.count((uint16_t)(h ^ 0xFFFF));
+            if (maybe) {
+                hits++;
+                if (reported.size() < 24) reported.push_back(v);
+                feed(v);
+                feed(v ^ (uint64_t)g_slide);
+            }
+            // 相邻 2 / 4 qword 的 XOR 组合(key 由多个常量拼出来时)
+            if (i + 1 < n) {
+                uint64_t w = v ^ q[i + 1];
+                if (want.count((uint16_t)(w >> 48))) { hits++; feed(w); }
+            }
+            if (i + 3 < n) {
+                uint64_t w = v ^ q[i + 1] ^ q[i + 2] ^ q[i + 3];
+                if (want.count((uint16_t)(w >> 48))) { hits++; feed(w); }
+            }
+            if (best.score >= 0 && hits > 64) goto done;
+        }
+    }
+done:
+    if (hintKeys) {
+        uint64_t kk[4] = {0,0,0,0};
+        if (rd(hintKeys, kk[0]) | rd(hintKeys + 8, kk[1]) | rd(hintKeys + 16, kk[2]) | rd(hintKeys + 24, kk[3])) {
+            for (int i = 0; i < 4; i++) { feed(kk[i]); feed(kk[i] ^ kk[(i + 1) & 3]); }
+        }
+    }
+    L(@"  key search: hits=%ld  verify=%ld  %.1fs", hits, nv,
+      CFAbsoluteTimeGetCurrent() - t0);
+    if (best.score < 0 && !reported.empty()) {
+        L(@"  候选 key(段内高位匹配), 供人工核对:");
+        for (size_t i = 0; i < reported.size(); i++)
+            L(@"    #%zu 0x%016llx", i, (unsigned long long)reported[i]);
+    }
+    return best.score >= 0;
+}
+
+// ---------------- GUObjectArray 候选 ----------------
 struct Cand { uintptr_t addr, objs; uint32_t mx, nm, mc, nc; };
 
 static std::vector<Cand> findCands(const std::vector<uint8_t>& buf, uintptr_t dStart) {
@@ -121,168 +328,283 @@ static std::vector<Cand> findCands(const std::vector<uint8_t>& buf, uintptr_t dS
         uint32_t nm = *(const uint32_t*)(buf.data() + off + 0x24);
         uint32_t mc = *(const uint32_t*)(buf.data() + off + 0x28);
         uint32_t nc = *(const uint32_t*)(buf.data() + off + 0x2C);
-        if (nm < 5000 || nm > 4000000) continue;
-        if (mx < nm || mx > 4000000) continue;
+        if (nm < 5000 || nm > 8000000) continue;
+        if (mx < nm || mx > 8000000) continue;
         if (mx % 0x10000) continue;
-        if (mc != mx / 0x10000) continue;
-        if (nc != (nm + 0xFFFF) / 0x10000) continue;
+        if (mc < mx / 0x10000 || mc > mx / 0x10000 + 1) continue;
+        uint32_t need = (nm + 0xFFFF) / 0x10000;
+        if (nc < need || nc > need + 1) continue;
         v.push_back({dStart + off, objs, mx, nm, mc, nc});
     }
     return v;
 }
 
-// 读 __DATA；某页不可读就补 0 继续，不再整段中断
-static size_t readData(uintptr_t dStart, size_t sz, std::vector<uint8_t>& buf) {
-    buf.assign(sz, 0);
-    size_t badPages = 0;
-    for (size_t off = 0; off < sz; ) {
-        size_t chunk = std::min<size_t>(1u << 20, sz - off);
-        vm_size_t got = 0;
-        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(dStart + off), (vm_size_t)chunk,
-                              (vm_address_t)(buf.data() + off), &got) != KERN_SUCCESS) {
-            for (size_t p = 0; p < chunk; p += 0x4000) {
-                size_t m = std::min<size_t>(0x4000, chunk - p);
-                vm_size_t g2 = 0;
-                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(dStart + off + p), (vm_size_t)m,
-                                      (vm_address_t)(buf.data() + off + p), &g2) != KERN_SUCCESS) badPages++;
-            }
-        }
-        off += chunk;
-    }
-    return badPages;
+// ---------------- 堆兜底扫描 ----------------
+static std::unordered_map<uintptr_t,int> g_vtcache;   // vt -> 1/0
+static bool vtableOK(uintptr_t vt) {
+    auto it = g_vtcache.find(vt);
+    if (it != g_vtcache.end()) return it->second != 0;
+    uint64_t f0 = 0, f1 = 0;
+    bool ok = rd(vt, f0) && inImg((uintptr_t)f0) && rd(vt + 8, f1) && inImg((uintptr_t)f1);
+    g_vtcache[vt] = ok ? 1 : 0;
+    return ok;
 }
 
+// 加密 chunk 的形态特征: 步长 0x18 处连续大量非零 qword 且高 16 位恒定
+// (对象指针高 16 位为 0, 异或常量后高位就恒等于 key 高位)
+static void scanEncChunkShape(const uint64_t* w, size_t nq, uintptr_t base, std::vector<uintptr_t>& out) {
+    if (nq < 3 * 300) return;
+    for (size_t i = 0; i + 3 * 300 <= nq; i++) {
+        uint64_t v = w[i];
+        if (!v) continue;
+        uint16_t h = (uint16_t)(v >> 48);
+        if (!h || h == 0xFFFF) continue;
+        size_t a = i; int run = 0;
+        while (a + 3 <= nq && w[a] && (uint16_t)(w[a] >> 48) == h) { run++; a += 3; }
+        if (run >= 300) {
+            out.push_back(base + i * 8);
+            i = a;
+        }
+    }
+}
+
+static void heapFallback(uintptr_t objsHint) {
+    setStatus(@"🧠 解密失败, 转入堆扫描兜底…");
+    L(@"---- HEAP FALLBACK: vtable 聚类 (不需要 key) ----");
+
+    std::unordered_map<uintptr_t,int> hist;
+    std::unordered_map<uintptr_t,uintptr_t> samp;
+    std::unordered_map<uintptr_t,uintptr_t> sampVt;
+    std::vector<uintptr_t> encChunks;
+    long long scannedMB = 0, objsFound = 0;
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+
+    mach_vm_address_t addr = 0x100000000ULL;
+    const mach_vm_address_t limit = 0x0000FF0000000000ULL;
+    std::vector<uint8_t> buf;
+
+    while (addr < limit) {
+        mach_vm_size_t rsz = 0;
+        vm_region_basic_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t op = MACH_PORT_NULL;
+        mach_vm_address_t q = addr;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &q, &rsz, VM_REGION_BASIC_INFO_64,
+                                         (vm_region_info_t)&bi, &cnt, &op);
+        if (op != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), op);
+        if (kr != KERN_SUCCESS) break;
+        if (q + rsz <= addr) { addr += 0x4000; continue; }
+        addr = q + rsz;
+
+        if (!(bi.protection & VM_PROT_READ)) continue;
+        if (bi.protection & VM_PROT_EXECUTE) continue;
+        if (rsz < 0x4000) continue;
+        if (rsz > (mach_vm_size_t)512 << 20) continue;          // 跳过纹理/音频大块
+        if (scannedMB > 2048) break;
+
+        for (mach_vm_size_t off = 0; off < rsz; off += (mach_vm_size_t)1 << 20) {
+            size_t m = (size_t)std::min<mach_vm_size_t>((mach_vm_size_t)1 << 20, rsz - off);
+            if (m < 0x40) break;
+            buf.resize(m);
+            if (!sr((uintptr_t)(q + off), buf.data(), m)) continue;
+            scannedMB += (long long)(m >> 20);
+            const uint64_t* w = (const uint64_t*)buf.data();
+            size_t nq = m / 8;
+
+            for (size_t i = 0; i + 5 <= nq; i++) {
+                uint64_t vt = w[i];
+                if (!inImg((uintptr_t)vt) || (vt & 7)) continue;
+                uint64_t cls = w[i + 2];
+                if (cls && !isHeap((uintptr_t)cls)) continue;
+                uint64_t out = w[i + 4];
+                if (out && !isHeap((uintptr_t)out)) continue;
+                uintptr_t o = (uintptr_t)(q + off + i * 8);
+                if (!vtableOK((uintptr_t)vt)) continue;
+                hist[(uintptr_t)vt]++;
+                if (!samp.count((uintptr_t)vt)) { samp[(uintptr_t)vt] = o; sampVt[(uintptr_t)vt] = (uintptr_t)vt; }
+                objsFound++;
+            }
+            scanEncChunkShape(w, nq, (uintptr_t)(q + off), encChunks);
+
+            if ((scannedMB % 256) == 0)
+                setStatus([NSString stringWithFormat:@"🧠 堆扫描 %.0f MB  对象 %lld  类 %zu  %.0fs",
+                           (double)scannedMB, objsFound, hist.size(),
+                           CFAbsoluteTimeGetCurrent() - t0]);
+        }
+    }
+
+    L(@"heap scanned ~%lld MB, obj-like=%lld, vtable types=%zu, %.1fs",
+      scannedMB, objsFound, hist.size(), CFAbsoluteTimeGetCurrent() - t0);
+
+    if (!encChunks.empty()) {
+        L(@"---- 疑似加密 chunk (高 16 位恒定 + 0x18 步长) ----");
+        for (size_t i = 0; i < encChunks.size() && i < 16; i++) {
+            L(@"  chunk?  %p", (void*)encChunks[i]);
+            uint64_t e0 = 0;
+            if (rd(encChunks[i], e0))
+                L(@"          enc0 = 0x%016llx   high16 = 0x%04x", (unsigned long long)e0,
+                  (unsigned)(e0 >> 48));
+        }
+        L(@"  用法: 把上面的 enc0 当 (enc chunk0) 代入, 其 high16 就是 key 的高 16 位;");
+        L(@"        再把对应 chunk 的地址与 objsHint=%p 对照, 即可确认是不是 GUObjectArray 的 chunk 数组。",
+          (void*)objsHint);
+    }
+
+    if (hist.empty()) { L(@"!! 堆里也没有 vtable 特征 —— 对象与 vtable 都被加密/混淆, 需静态定位解密函数"); return; }
+
+    std::vector<std::pair<uintptr_t,int>> v(hist.begin(), hist.end());
+    std::sort(v.begin(), v.end(), [](const std::pair<uintptr_t,int>& a, const std::pair<uintptr_t,int>& b) {
+        return a.second > b.second;
+    });
+    L(@"---- CLASS HISTOGRAM (vtable 明文的聚类; vt 为 RVA, 跨次运行稳定) ----");
+    int shown = 0;
+    for (size_t i = 0; i < v.size() && shown < 200; i++) {
+        if (v[i].second < 30) continue;
+        uintptr_t vt = v[i].first;
+        uintptr_t o = samp[vt];
+        uint8_t b[0x28] = {0};
+        sr(o, b, sizeof b);
+        uint32_t ni = *(uint32_t*)(b + 0x18);
+        L(@"  [%3d] vt=+0x%-10lx count=%-7d sample=%p ni=0x%x",
+          shown + 1, (unsigned long)(vt - g_base), v[i].second, (void*)o, ni);
+        shown++;
+    }
+    L(@"classes(total)=%zu  printed=%d", v.size(), shown);
+    L(@"=== DONE (fallback) ===");
+}
+
+// ---------------- 枚举 ----------------
+static void dumpObjects(const Cand& bc, const Cfg& cfg) {
+    uint32_t num = bc.nm, nchunks = bc.nc;
+    { uint32_t cur = 0; if (rd(bc.addr + 0x24, cur) && cur >= num && cur <= bc.mx) num = cur; }
+    std::unordered_map<uintptr_t, int> hist;
+    std::unordered_map<uintptr_t, uintptr_t> sample, sampleVt;
+    std::vector<uint8_t> cbuf;
+    int n = 0, rejected = 0, badChunks = 0;
+    L(@"---- OBJECTS (前 200 个; 全部写入 ue_dump.txt) ----");
+    for (uint32_t ci = 0; ci < nchunks; ci++) {
+        setStatus([NSString stringWithFormat:@"📦 chunk %u/%u  已得 %d", ci + 1, nchunks, n]);
+        uintptr_t enc = 0;
+        if (!rd(bc.objs + (uintptr_t)ci * 8, enc) || !enc) continue;
+        uintptr_t chunk = decode(enc, cfg);
+        if (!isHeap(chunk)) { badChunks++; continue; }
+        if (num <= ci * 0x10000) break;          // 防止读到 Num 之外的 chunk
+        uint32_t cnt = std::min<uint32_t>(0x10000, num - ci * 0x10000);
+        cbuf.assign((size_t)cnt * cfg.stride, 0);
+        if (!sr(chunk, cbuf.data(), cbuf.size())) { badChunks++; LF(@"chunk %u 读取失败 %p", ci, (void*)chunk); continue; }
+        for (uint32_t j = 0; j < cnt; j++) {
+            uint64_t oEnc = *(const uint64_t*)(cbuf.data() + (size_t)j * cfg.stride);
+            if (!oEnc) continue;
+            uintptr_t o = decObj(oEnc, cfg);
+            uint8_t b[0x28];
+            if (!isHeap(o) || !sr(o, b, sizeof b)) { rejected++; continue; }
+            uintptr_t vt  = *(const uintptr_t*)(b + 0x00);
+            uintptr_t cls = *(const uintptr_t*)(b + 0x10);
+            uint32_t  ni  = *(const uint32_t*)(b + 0x18);
+            uintptr_t out = *(const uintptr_t*)(b + 0x20);
+            if (!inImg(vt)) { rejected++; continue; }
+            n++;
+            hist[cls]++;
+            if (!sample.count(cls)) { sample[cls] = o; sampleVt[cls] = vt; }
+            uint32_t idx = ci * 0x10000 + j;
+            NSString* line = [NSString stringWithFormat:
+                @"[%06u] %p  vt=+0x%lx  cls=%p  ni=0x%x  outer=%p",
+                idx, (void*)o, (unsigned long)(vt - g_base), (void*)cls, ni, (void*)out];
+            emit(line, n <= 200);
+        }
+    }
+    L(@"objects = %d, rejected = %d, badChunks = %d, classes = %zu", n, rejected, badChunks, (size_t)hist.size());
+    std::vector<std::pair<uintptr_t,int>> v(hist.begin(), hist.end());
+    std::sort(v.begin(), v.end(), [](const std::pair<uintptr_t,int>& a, const std::pair<uintptr_t,int>& b) {
+        return a.second > b.second;
+    });
+    L(@"---- CLASS HISTOGRAM (vt = vtable 相对 base 的 RVA) ----");
+    for (size_t i = 0; i < v.size() && i < 120; i++)
+        L(@"  cls=%p  count=%d  sample=%p  vt=+0x%lx", (void*)v[i].first, v[i].second,
+          (void*)sample[v[i].first], (unsigned long)(sampleVt[v[i].first] - g_base));
+    L(@"=== DONE ===");
+}
+
+// ---------------- 主流程 ----------------
 static void runDump(void) {
     @autoreleasepool {
-        g_base = (uintptr_t)_dyld_get_image_header(0);
         const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
-        intptr_t slide = _dyld_get_image_vmaddr_slide(0);
-        L(@"=== SCAN DUMP v2  base=%p ===", (void*)g_base);
+        g_slide = _dyld_get_image_vmaddr_slide(0);
+        g_base = (uintptr_t)mh;
+        L(@"=== SCAN DUMP v3  base=%p ===", (void*)g_base);
+        collectSegs(mh, g_slide);
+        L(@"image %p - %p  (%zu 段)", (void*)g_imgLo, (void*)g_imgHi, g_segs.size());
+        for (auto& s : g_segs)
+            L(@"  seg %-18s %p  %.2f MB", s.nm, (void*)s.a, (double)s.sz / 1048576.0);
 
-        uintptr_t dStart = 0, dEnd = 0;
-        g_imgLo = UINTPTR_MAX; g_imgHi = 0;
-        const uint8_t* p = (const uint8_t*)(mh + 1);
-        for (uint32_t i = 0; i < mh->ncmds; i++) {
-            const struct load_command* lc = (const struct load_command*)p;
-            if (lc->cmd == LC_SEGMENT_64) {
-                const struct segment_command_64* sg = (const struct segment_command_64*)lc;
-                if (strcmp(sg->segname, "__PAGEZERO") != 0 && sg->vmsize) {
-                    g_imgLo = std::min<uintptr_t>(g_imgLo, (uintptr_t)(sg->vmaddr + slide));
-                    g_imgHi = std::max<uintptr_t>(g_imgHi, (uintptr_t)(sg->vmaddr + slide + sg->vmsize));
-                }
-                if (strncmp(sg->segname, "__DATA", 6) == 0 && strcmp(sg->segname, "__DATA_CONST") != 0
-                    && strcmp(sg->segname, "__DATA_DIRTY") != 0) {
-                    dStart = (uintptr_t)(sg->vmaddr + slide);
-                    dEnd = dStart + (uintptr_t)sg->vmsize;
-                }
-            }
-            p += lc->cmdsize;
-        }
-        L(@"image %p - %p", (void*)g_imgLo, (void*)g_imgHi);
-        L(@"__DATA %p - %p  (%.1f MB)", (void*)dStart, (void*)dEnd, (double)(dEnd - dStart) / 1048576.0);
-        if (!dStart || dEnd <= dStart) { L(@"!! no __DATA"); return; }
-        size_t sz = (size_t)(dEnd - dStart);
-
-        // ---- 1) 等游戏加载: 轮询到 Num 连续两次不变 (最多 150 秒) ----
+        // 1) 定位 GUObjectArray: 只扫 __DATA(含 CONST/DIRTY)
         std::vector<uint8_t> buf;
         std::vector<Cand> cands;
-        uintptr_t watch = 0; uint32_t lastNum = 0; int stable = 0;
+        uintptr_t watch = 0; uint32_t lastNum = 0;
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         for (;;) {
-            size_t bad = readData(dStart, sz, buf);
-            cands = findCands(buf, dStart);
+            cands.clear();
+            for (auto& s : g_segs) {
+                if (strncmp(s.nm, "__DATA", 6) != 0) continue;
+                readSeg(s, buf);
+                auto c = findCands(buf, s.a);
+                cands.insert(cands.end(), c.begin(), c.end());
+            }
             double el = CFAbsoluteTimeGetCurrent() - t0;
             if (!cands.empty()) {
                 Cand mx = *std::max_element(cands.begin(), cands.end(),
                                             [](const Cand& a, const Cand& b){ return a.nm < b.nm; });
-                stable = (mx.addr == watch && mx.nm == lastNum) ? stable + 1 : 0;
+                setStatus([NSString stringWithFormat:@"⏳ 已找到 GUObjectArray Num=%u  %.0fs", mx.nm, el]);
+                if (mx.addr == watch && mx.nm == lastNum) break;
                 watch = mx.addr; lastNum = mx.nm;
-                setStatus([NSString stringWithFormat:@"⏳ 等待加载稳定… Num=%u (%d/1) %.0fs", mx.nm, stable, el]);
-                if (stable >= 1) break;
             } else {
-                setStatus([NSString stringWithFormat:@"⏳ 搜索 GUObjectArray… %.0fs  (坏页 %zu)", el, bad]);
+                setStatus([NSString stringWithFormat:@"⏳ 搜索 GUObjectArray… %.0fs", el]);
             }
-            if (el > 150) break;
+            if (el > 180) break;
             [NSThread sleepForTimeInterval:3.0];
         }
         L(@"candidates = %zu (waited %.0fs)", cands.size(), CFAbsoluteTimeGetCurrent() - t0);
         for (auto& c : cands)
-            L(@"HIT __DATA+0x%lx  Objs=%p Max=%u Num=%u MaxCh=%u NumCh=%u",
-              (unsigned long)(c.addr - dStart), (void*)c.objs, c.mx, c.nm, c.mc, c.nc);
-        if (cands.empty()) { L(@"!! GUObjectArray not found"); return; }
+            L(@"HIT __DATA  addr=%p Objs=%p Max=%u Num=%u MaxCh=%u NumCh=%u",
+              (void*)c.addr, (void*)c.objs, c.mx, c.nm, c.mc, c.nc);
+        if (cands.empty()) { L(@"!! GUObjectArray not found"); heapFallback(0); return; }
 
-        // ---- 2) 对每个候选验证 key / stride, 取得分最高者 ----
-        setStatus(@"🔑 正在验证 key / stride …");
+        // 2) 试 key
+        setStatus(@"🔑 验证 key / 算法 / stride …");
         Cand bc = cands[0]; Cfg bcfg; bool ok = false;
-        const uintptr_t kHintKeyOff = 0x62aeee0ULL;   // 仅作额外提示, 找不到也不影响
+        const uintptr_t kHintKeyOff = 0x62aeee0ULL;
         size_t lim = std::min<size_t>(cands.size(), 8);
         for (size_t i = 0; i < lim; i++) {
             Cfg c;
-            if (findCfg(cands[i].objs, buf, g_base + kHintKeyOff, c)) {
-                L(@"cand#%zu score=%d key=0x%llx shift=%d objMode=%d stride=0x%llx", i, c.score,
-                  (unsigned long long)c.key, c.shift, c.objMode, (unsigned long long)c.stride);
+            L(@"-- cand#%zu objs=%p --", i, (void*)cands[i].objs);
+            if (findCfg(cands[i].objs, g_base + kHintKeyOff, c)) {
+                L(@"cand#%zu  score=%d  algo=%s shift=%d objMode=%d key=0x%016llx stride=0x%llx",
+                  i, c.score, algoName(c.algo), c.shift, c.objMode,
+                  (unsigned long long)c.key, (unsigned long long)c.stride);
                 if (!ok || c.score > bcfg.score) { bc = cands[i]; bcfg = c; ok = true; }
-            } else L(@"cand#%zu: 没有任何配置能解出像 UObject 的数据", i);
-        }
-        if (!ok) {
-            L(@"!! 解密失败 (key 可能不在 __DATA / 加密算法不同), 下面是 chunk0 原始数据供分析");
-            uintptr_t enc0 = 0; rd(bc.objs, enc0);
-            L(@"enc chunk0 = 0x%llx", (unsigned long long)enc0);
-            return;
-        }
-        L(@"USE  GUObjectArray=%p  Objs=%p  Num=%u  stride=0x%llx", (void*)bc.addr, (void*)bc.objs,
-          bc.nm, (unsigned long long)bcfg.stride);
-
-        // ---- 3) 枚举对象 (按 chunk 批量读, 不再逐个 vm_read item) ----
-        uint32_t num = bc.nm, nchunks = bc.nc;
-        { uint32_t cur = 0; if (rd(bc.addr + 0x24, cur) && cur >= num && cur <= bc.mx) num = cur; }
-        std::unordered_map<uintptr_t, int> hist;
-        std::unordered_map<uintptr_t, uintptr_t> sample, sampleVt;
-        std::vector<uint8_t> cbuf;
-        int n = 0, rejected = 0, badChunks = 0;
-        L(@"---- OBJECTS (前 200 个; 全部写入 ue_dump.txt) ----");
-        for (uint32_t ci = 0; ci < nchunks; ci++) {
-            setStatus([NSString stringWithFormat:@"📦 枚举对象 chunk %u/%u  已得 %d", ci + 1, nchunks, n]);
-            uintptr_t enc = 0;
-            if (!rd(bc.objs + (uintptr_t)ci * 8, enc) || !enc) continue;
-            uintptr_t chunk = decPtr(enc, bcfg.key, bcfg.shift);
-            if (!isHeap(chunk)) { badChunks++; continue; }
-            uint32_t cnt = std::min<uint32_t>(0x10000, num - ci * 0x10000);
-            cbuf.assign((size_t)cnt * bcfg.stride, 0);
-            if (!sr(chunk, cbuf.data(), cbuf.size())) { badChunks++; LF(@"chunk %u 读取失败 @%p", ci, (void*)chunk); continue; }
-            for (uint32_t j = 0; j < cnt; j++) {
-                uintptr_t oEnc = *(uintptr_t*)(cbuf.data() + (size_t)j * bcfg.stride);
-                if (!oEnc) continue;
-                uintptr_t o = decObj(oEnc, bcfg);
-                uint8_t b[0x28];
-                if (!isHeap(o) || !sr(o, b, sizeof b)) { rejected++; continue; }
-                uintptr_t vt  = *(uintptr_t*)(b + 0x00);
-                uintptr_t cls = *(uintptr_t*)(b + 0x10);
-                uint32_t  ni  = *(uint32_t*)(b + 0x18);
-                uintptr_t out = *(uintptr_t*)(b + 0x20);
-                if (!inImg(vt)) { rejected++; continue; }
-                n++;
-                hist[cls]++;
-                if (!sample.count(cls)) { sample[cls] = o; sampleVt[cls] = vt; }
-                uint32_t idx = ci * 0x10000 + j;
-                NSString* line = [NSString stringWithFormat:
-                    @"[%06u] %p  vt=+0x%lx  cls=%p  ni=0x%x  outer=%p",
-                    idx, (void*)o, (unsigned long)(vt - g_base), (void*)cls, ni, (void*)out];
-                emit(line, n <= 200);
+            } else {
+                L(@"cand#%zu: 高位剪枝后仍无解 (key 不是段内常量 / 算法不在此族内)", i);
             }
         }
-        L(@"objects = %d, rejected = %d, badChunks = %d, classes = %zu", n, rejected, badChunks, (size_t)hist.size());
+        if (!ok) {
+            uint64_t enc0 = 0; rd(bc.objs, enc0);
+            L(@"!! 解密失败  enc chunk0 = 0x%016llx  high16=0x%04x", (unsigned long long)enc0,
+              (unsigned)(enc0 >> 48));
+            L(@"   结论: 纯 XOR 时 key 高 16 位必为 0x%04x; 若段内不存在该 qword,", (unsigned)(enc0 >> 48));
+            L(@"         key 由代码运行时算出(与 base/slide 之类拼装), 需静态定位。");
+            heapFallback(bc.objs);
+            return;
+        }
+        L(@"USE  GUObjectArray=%p  Objs=%p  Num=%u  stride=0x%llx  algo=%s",
+          (void*)bc.addr, (void*)bc.objs, bc.nm, (unsigned long long)bcfg.stride, algoName(bcfg.algo));
 
-        std::vector<std::pair<uintptr_t,int>> v(hist.begin(), hist.end());
-        std::sort(v.begin(), v.end(), [](auto& a, auto& b){ return a.second > b.second; });
-        L(@"---- CLASS HISTOGRAM (vt = vtable 相对 base 的 RVA, 跨次运行稳定) ----");
-        for (size_t i = 0; i < v.size() && i < 120; i++)
-            L(@"  cls=%p  count=%d  sample=%p  vt=+0x%lx", (void*)v[i].first, v[i].second,
-              (void*)sample[v[i].first], (unsigned long)(sampleVt[v[i].first] - g_base));
-        L(@"=== DONE ===");
+        // 3) 枚举
+        setStatus(@"📦 枚举对象…");
+        dumpObjects(bc, bcfg);
     }
 }
 
+// ======================= UI（沿用 v2） =======================
 static UIWindow* keyWin(void) {
     for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
         if ([sc isKindOfClass:UIWindowScene.class])
@@ -313,11 +635,9 @@ static void setStatus(NSString* s) {
     });
 }
 
-
-// ======================= UI =======================
 @interface DumpPanelVC : UIViewController
-@property (nonatomic, copy)   NSString* fullText;     // 全文（复制/分享用）
-@property (nonatomic, copy)   NSString* filePath;     // ue_dump.txt
+@property (nonatomic, copy)   NSString* fullText;
+@property (nonatomic, copy)   NSString* filePath;
 @property (nonatomic, strong) UITextView* tv;
 @property (nonatomic, strong) UIButton* btnCopy;
 @property (nonatomic, assign) CGFloat fontSize;
@@ -342,12 +662,10 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.fontSize = 10;
-    UIColor* bgDark = [UIColor colorWithWhite:0.07 alpha:1];
-    self.view.backgroundColor = bgDark;
+    self.view.backgroundColor = [UIColor colorWithWhite:0.07 alpha:1];
 
-    // 顶部标题栏
     UILabel* title = [UILabel new];
-    title.text = @"UE Dump";
+    title.text = @"UE Dump v3";
     title.textColor = UIColor.whiteColor;
     title.font = [UIFont boldSystemFontOfSize:18];
 
@@ -375,7 +693,6 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
     header.alignment = UIStackViewAlignmentCenter;
     header.translatesAutoresizingMaskIntoConstraints = NO;
 
-    // 第一行按钮：复制(主) + 分享
     self.btnCopy = makeBtn(@"📋 复制全部", [UIColor colorWithRed:0.12 green:0.55 blue:0.95 alpha:1], self, @selector(onCopy));
     UIButton* share = makeBtn(@"分享/导出", [UIColor colorWithWhite:0.25 alpha:1], self, @selector(onShare:));
     UIStackView* row1 = [[UIStackView alloc] initWithArrangedSubviews:@[self.btnCopy, share]];
@@ -383,7 +700,6 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
     row1.spacing = 8;
     row1.distribution = UIStackViewDistributionFillEqually;
 
-    // 第二行：字号 / 跳转
     UIColor* gray = [UIColor colorWithWhite:0.18 alpha:1];
     UIButton* fm = makeBtn(@"A−", gray, self, @selector(onFontMinus));
     UIButton* fp = makeBtn(@"A+", gray, self, @selector(onFontPlus));
@@ -399,7 +715,6 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
     bar.spacing = 8;
     bar.translatesAutoresizingMaskIntoConstraints = NO;
 
-    // 文本区
     self.tv = [UITextView new];
     self.tv.translatesAutoresizingMaskIntoConstraints = NO;
     self.tv.backgroundColor = UIColor.blackColor;
@@ -426,7 +741,6 @@ static UIButton* makeBtn(NSString* title, UIColor* bg, id target, SEL sel) {
     ]];
 }
 
-// 屏幕只显示前 30000 字符以保证流畅；复制/分享始终是全文
 - (NSString*)displayText {
     const NSUInteger kMax = 30000;
     if (self.fullText.length <= kMax) return self.fullText;
@@ -495,10 +809,9 @@ static void entry(void) {
         NSString* path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
         g_fp = fopen(path.UTF8String, "w");
         L(@"loaded -> %@", path);
-        // 10 秒后开始, 之后全部在后台线程运行, 不再卡住游戏主线程
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            setStatus(@"⏳ UE Dump 启动…");
+            setStatus(@"⏳ UE Dump v3 启动…");
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
                 runDump();
                 if (g_fp) { fclose(g_fp); g_fp = NULL; }
