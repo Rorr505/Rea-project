@@ -1,20 +1,16 @@
-// dumper.mm — 极简版: 只用硬编码偏移读 GUObjectArray
-// GUObjectArray = base + 0x6303330   (从运行时 __DATA 转储算出, 已交叉验证)
+// dumper.mm — 在 __DATA 段内扫描 GUObjectArray 结构（不依赖任何硬编码偏移）
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <mach/mach.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
 
-#define GUOBJ_OFF 0x6303330ULL
-#define FNAME_KEY_OFF 0x62aeef0ULL
-
 static uintptr_t g_base = 0;
 static FILE* g_fp = NULL;
-static NSString* g_path = nil;
 static NSMutableString* g_out = nil;
 
 static void L(NSString* fmt, ...) {
@@ -23,7 +19,6 @@ static void L(NSString* fmt, ...) {
     va_end(ap);
     if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
     if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
-    NSLog(@"[UED] %@", s);
 }
 
 static inline bool sr(uintptr_t a, void* d, size_t n) {
@@ -33,78 +28,102 @@ static inline bool sr(uintptr_t a, void* d, size_t n) {
                              (vm_address_t)d, &got) == KERN_SUCCESS && got == (vm_size_t)n;
 }
 template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, sizeof(T)); }
+static inline bool isHeap(uintptr_t v) { return v > 0x100000000ULL && (v >> 48) == 0 && (v & 7) == 0; }
 
 static void runDump(void) {
     @autoreleasepool {
         g_base = (uintptr_t)_dyld_get_image_header(0);
-        L(@"=== FIXED DUMP  base=%p ===", (void*)g_base);
+        const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+        L(@"=== SCAN DUMP  base=%p ===", (void*)g_base);
 
-        uintptr_t P = g_base + (uintptr_t)GUOBJ_OFF;
-        uintptr_t objs = 0;
-        uint32_t mx = 0, nm = 0, nc = 0;
-        rd(P + 0x10, objs);
-        rd(P + 0x20, mx);
-        rd(P + 0x24, nm);
-        rd(P + 0x2C, nc);
-        L(@"GUObjectArray P=%p  ObjObjects=%p  Max=%u  Num=%u  Chunks=%u",
-          (void*)P, (void*)objs, mx, nm, nc);
-
-        if (!objs || nm < 1000 || nm > 4000000 || nc < 1 || nc > 0x40) {
-            L(@"!! 结构校验失败, 试着看原始字节:");
-            uint8_t raw[0x40] = {0};
-            if (sr(P, raw, sizeof raw)) {
-                for (int i = 0; i < 0x40; i += 16) {
-                    NSMutableString* h = [NSMutableString string];
-                    for (int j = 0; j < 16; j++) [h appendFormat:@"%02x ", raw[i + j]];
-                    L(@"    +0x%02x  %@", i, h);
+        uintptr_t dStart = 0, dEnd = 0;
+        const uint8_t* p = (const uint8_t*)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            const struct load_command* lc = (const struct load_command*)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                if (strncmp(sg->segname, "__DATA", 6) == 0 && strcmp(sg->segname, "__DATA_CONST") != 0
+                    && strcmp(sg->segname, "__DATA_DIRTY") != 0) {
+                    dStart = (uintptr_t)(sg->vmaddr + slide);
+                    dEnd = dStart + (uintptr_t)sg->vmsize;
                 }
             }
-            return;
+            p += lc->cmdsize;
+        }
+        L(@"__DATA %p - %p  (%.1f MB)", (void*)dStart, (void*)dEnd,
+          (double)(dEnd - dStart) / 1048576.0);
+        if (!dStart || dEnd <= dStart) { L(@"!! no __DATA"); return; }
+
+        size_t sz = (size_t)(dEnd - dStart);
+        std::vector<uint8_t> buf(sz, 0);
+        for (size_t off = 0; off < sz; ) {
+            size_t chunk = std::min<size_t>(1u << 20, sz - off);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(dStart + off),
+                                  (vm_size_t)chunk, (vm_address_t)(buf.data() + off),
+                                  &got) != KERN_SUCCESS) {
+                L(@"read fail @+0x%zx", off);
+                break;
+            }
+            off += chunk;
         }
 
-        // ---- 枚举全部对象（不需要 GNames）----
+        std::string best;
+        uintptr_t bP = 0, bObjs = 0;
+        uint32_t bMx = 0, bNm = 0, bMc = 0, bNc = 0;
+        int hits = 0;
+        for (size_t off = 0; off + 0x38 <= sz; off += 8) {
+            uintptr_t objs = *(uintptr_t*)(buf.data() + off + 0x10);
+            if (!isHeap(objs)) continue;
+            uint32_t mx = *(uint32_t*)(buf.data() + off + 0x20);
+            uint32_t nm = *(uint32_t*)(buf.data() + off + 0x24);
+            uint32_t mc = *(uint32_t*)(buf.data() + off + 0x28);
+            uint32_t nc = *(uint32_t*)(buf.data() + off + 0x2C);
+            if (nm < 5000 || nm > 4000000) continue;
+            if (mx < nm || mx > 4000000) continue;
+            if (mx % 0x10000) continue;
+            if (mc != mx / 0x10000) continue;
+            if (nc != (nm + 0xFFFF) / 0x10000) continue;
+            hits++;
+            L(@"HIT __DATA+0x%zx  Objs=%p Max=%u Num=%u MaxCh=%u NumCh=%u",
+              off, (void*)objs, mx, nm, mc, nc);
+            if (!bP) { bP = dStart + off; bObjs = objs; bMx = mx; bNm = nm; bMc = mc; bNc = nc; }
+        }
+        L(@"candidates = %d", hits);
+        if (!bP) { L(@"!! GUObjectArray not found"); return; }
+
+        // 枚举对象
         std::unordered_map<uintptr_t, int> hist;
         std::unordered_map<uintptr_t, uintptr_t> sample;
         int n = 0;
         const uint64_t stride = 0x18;
-
         L(@"---- OBJECTS ----");
-        for (uint32_t i = 0; i < nm; i++) {
+        for (uint32_t i = 0; i < bNm; i++) {
             uint32_t ci = i >> 16, ii = i & 0xFFFF;
-            if ((int32_t)ci >= (int32_t)nc) break;
+            if ((int32_t)ci >= (int32_t)bNc) break;
             uintptr_t chunk = 0;
-            if (!rd(objs + (uintptr_t)ci * 8, chunk) || !chunk) continue;
+            if (!rd(bObjs + (uintptr_t)ci * 8, chunk) || !chunk) continue;
             uintptr_t o = 0;
             if (!rd(chunk + (uintptr_t)ii * stride, o) || !o) continue;
             uint8_t b[0x28];
             if (!sr(o, b, sizeof b)) continue;
             uintptr_t cls = *(uintptr_t*)(b + 0x10);
             uint32_t  ni  = *(uint32_t*)(b + 0x18);
-            int32_t   nn  = *(int32_t*)(b + 0x1C);
             uintptr_t out = *(uintptr_t*)(b + 0x20);
             n++;
             hist[cls]++;
             if (!sample.count(cls)) sample[cls] = o;
-            if (n <= 2500)
-                L(@"[%06u] %p  cls=%p  ni=0x%x  num=%d  outer=%p",
-                  i, (void*)o, (void*)cls, ni, nn, (void*)out);
+            if (n <= 2000)
+                L(@"[%06u] %p  cls=%p  ni=0x%x  outer=%p", i, (void*)o, (void*)cls, ni, (void*)out);
         }
-        L(@"objects = %d, unique classes = %zu", n, (size_t)hist.size());
+        L(@"objects = %d, classes = %zu", n, (size_t)hist.size());
 
         std::vector<std::pair<uintptr_t,int>> v(hist.begin(), hist.end());
         std::sort(v.begin(), v.end(), [](auto& a, auto& b){ return a.second > b.second; });
         L(@"---- CLASS HISTOGRAM ----");
         for (size_t i = 0; i < v.size() && i < 120; i++)
-            L(@"  cls=%p  count=%d  sample=%p",
-              (void*)v[i].first, v[i].second, (void*)sample[v[i].first]);
-
-        // ---- FName 的 XOR key（记录下来, 供下一步用）----
-        uint64_t k1 = 0, k2 = 0;
-        if (rd(g_base + FNAME_KEY_OFF, k1) && rd(g_base + FNAME_KEY_OFF + 8, k2))
-            L(@"FName XOR keys: k1=0x%llx k2=0x%llx  K=0x%llx",
-              (unsigned long long)k1, (unsigned long long)k2,
-              (unsigned long long)(k1 ^ k2));
-
+            L(@"  cls=%p  count=%d  sample=%p", (void*)v[i].first, v[i].second, (void*)sample[v[i].first]);
         L(@"=== DONE ===");
     }
 }
@@ -134,27 +153,15 @@ static void showPanel(NSString* text) {
     [w.rootViewController presentViewController:vc animated:YES completion:nil];
 }
 
-@interface UIViewController (UEDump)
-- (void)shareDumpFile;
-@end
-
-@implementation UIViewController (UEDump)
-- (void)shareDumpFile {
-    UIActivityViewController* avc = [[UIActivityViewController alloc]
-        initWithActivityItems:@[[NSURL fileURLWithPath:g_path]] applicationActivities:nil];
-    [self presentViewController:avc animated:YES completion:nil];
-}
-@end
-
 __attribute__((constructor))
 static void entry(void) {
     @autoreleasepool {
         g_out = [NSMutableString new];
         NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
                                                             NSUserDomainMask, YES).firstObject;
-        g_path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
-        g_fp = fopen(g_path.UTF8String, "w");
-        L(@"loaded -> %@", g_path);
+        NSString* path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
+        g_fp = fopen(path.UTF8String, "w");
+        L(@"loaded -> %@", path);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             runDump();
