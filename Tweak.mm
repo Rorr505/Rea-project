@@ -386,6 +386,77 @@ static void layoutProbe(uintptr_t imgLo, uintptr_t imgHi) {
     }
 }
 
+// ---- 在内存里找 chunk 指针的加密 key ----
+// 假设: enc = f(real, K), real 是页对齐的堆地址 (0x1_xxxx_xxxx), K 是存在内存某处的 64 位全局值
+struct KeyHit { int mode; uint64_t K; uint64_t R; uint64_t stride; int score; uintptr_t where; };
+static int chunkScore(uintptr_t R, uint64_t stride, uintptr_t imgLo, uintptr_t imgHi) {
+    uint8_t b[0x20 * 16];
+    if (!sr(R, b, (size_t)(stride * 16))) return -1;
+    int ok = 0;
+    for (int k = 0; k < 16; k++) {
+        uint64_t o = *(uint64_t*)(b + k * stride);
+        if (!isHeap(o)) continue;
+        uintptr_t vt = 0;
+        if (!rd((uintptr_t)o, vt)) continue;
+        if (vt >= imgLo && vt < imgHi) ok++;
+    }
+    return ok;
+}
+static uint64_t keyApply(int mode, uint64_t e, uint64_t K) {
+    switch (mode) { case 0: return e ^ K; case 1: return e - K; case 2: return e + K; default: return K - e; }
+}
+static std::vector<KeyHit> tryKeys(uint64_t e0, uint64_t e1, uintptr_t imgLo, uintptr_t imgHi, bool allRW) {
+    std::vector<KeyHit> hits;
+    const vm_size_t STEP = 4u << 20;
+    const uint64_t strides[3] = {0x10, 0x18, 0x20};
+    double total = allRW ? totalRW(0x1000, 0x40000000) : (double)(imgHi - imgLo), done = 0;
+    vm_address_t addr = 0;
+    while (hits.size() < 20) {
+        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
+        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
+                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
+        bool readable = (info.protection & VM_PROT_READ);
+        bool rw = readable && (info.protection & VM_PROT_WRITE);
+        bool inImg = (addr < imgHi && addr + size > imgLo);
+        bool want = allRW ? (rw && size >= 0x1000 && size <= (vm_size_t)0x40000000) : (readable && inImg);
+        if (want) {
+            std::vector<uint8_t> buf;
+            for (vm_size_t off = 0; off < size && hits.size() < 20; off += STEP) {
+                size_t n = (size_t)std::min<vm_size_t>(STEP, size - off);
+                buf.assign(n, 0);
+                done += n; stageProg(total > 0 ? done / total : 0);
+                vm_size_t got = 0;
+                if (vm_read_overwrite(mach_task_self(), (vm_address_t)(addr + off), n,
+                                      (vm_address_t)buf.data(), &got) != KERN_SUCCESS) continue;
+                for (size_t i = 0; i + 8 <= n; i += 8) {
+                    uint64_t K = *(uint64_t*)(buf.data() + i);
+                    uint64_t lo = K & 0xFFF;
+                    for (int mode = 0; mode < 4; mode++) {
+                        uint64_t need = (mode == 2) ? ((0 - e0) & 0xFFF) : (e0 & 0xFFF);
+                        if (lo != need) continue;
+                        uint64_t R = keyApply(mode, e0, K);
+                        uint64_t hi32 = R >> 32;
+                        if (hi32 < 1 || hi32 > 3) continue;
+                        for (int s = 0; s < 3; s++) {
+                            int sc = chunkScore((uintptr_t)R, strides[s], imgLo, imgHi);
+                            if (sc >= 10) {
+                                KeyHit h = {mode, K, R, strides[s], sc, (uintptr_t)(addr + off + i)};
+                                hits.push_back(h);
+                                L(@"KEYCAND mode=%d(%s) K=0x%llx R=%p stride=0x%llx score=%d  K@%p",
+                                  mode, mode == 0 ? "xor" : mode == 1 ? "e-K" : mode == 2 ? "e+K" : "K-e",
+                                  (unsigned long long)K, (void*)R, (unsigned long long)strides[s], sc, (void*)h.where);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        addr += size;
+    }
+    return hits;
+}
+
 static void runDump(void) {
     @autoreleasepool {
         g_base = (uintptr_t)_dyld_get_image_header(0);
@@ -521,22 +592,32 @@ static void runDump(void) {
             }
             if (!normal) {
                 L(@"!! chunk 指针无效(疑似加密) -> 启用内存扫描回退");
-                uintptr_t e0 = 0;
-                rd(bObjs, e0);
-                L(@"chunk table enc: e0=%p", (void*)e0);
+                uintptr_t e0 = 0, e1 = 0;
+                rd(bObjs, e0); if (bNc >= 2) rd(bObjs + 8, e1);
+                L(@"chunk table enc: e0=%p e1=%p", (void*)e0, (void*)e1);
                 uintptr_t imgLo, imgHi; imageRange(imgLo, imgHi);
                 L(@"image range %p - %p", (void*)imgLo, (void*)imgHi);
-                stageBegin(@"สแกนหา UObject ใน heap");
-                objMap = heapScanObjects(imgLo, imgHi, bMx);
-                useMap = objMap.size() >= 10000;
-                if (useMap) {
-                    stageBegin(@"ตรวจหา chunk array / คีย์");
-                    findItemArray(objMap, e0);
+                stageBegin(@"หา key ใน image data");
+                std::vector<KeyHit> kh = tryKeys(e0, e1, imgLo, imgHi, false);
+                if (kh.empty()) {
+                    stageBegin(@"หา key ใน heap ทั้งหมด");
+                    kh = tryKeys(e0, e1, imgLo, imgHi, true);
+                }
+                if (kh.empty()) {
+                    L(@"!! 没找到 key (XOR/ADD/SUB 全局值假设不成立) -> 需要看解密代码");
                 } else {
-                    L(@"!! heapScan 不可信 (uniqueIdx=%zu): UObject 布局/InternalIndex 假设不成立, 改做布局探测", objMap.size());
-                    objMap.clear();
-                    stageBegin(@"ตรวจโครงสร้าง UObject (layout probe)");
-                    layoutProbe(imgLo, imgHi);
+                    std::sort(kh.begin(), kh.end(), [](const KeyHit& a, const KeyHit& b){ return a.score > b.score; });
+                    KeyHit h = kh[0];
+                    stride = h.stride;
+                    L(@"采用 key: mode=%d K=0x%llx stride=0x%llx score=%d", h.mode, (unsigned long long)h.K, (unsigned long long)h.stride, h.score);
+                    for (uint32_t c = 0; c < bNc; c++) {
+                        uintptr_t e = 0;
+                        if (!rd(bObjs + (uintptr_t)c * 8, e)) continue;
+                        uintptr_t R = (uintptr_t)keyApply(h.mode, e, h.K);
+                        int sc = chunkScore(R, stride, imgLo, imgHi);
+                        L(@"chunk[%u] enc=%p -> %p (score %d)", c, (void*)e, (void*)R, sc);
+                        chunks[c] = R;
+                    }
                 }
             }
         }
