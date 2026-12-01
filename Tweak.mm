@@ -368,7 +368,8 @@ static void scanEncChunkShape(const uint64_t* w, size_t nq, uintptr_t base, std:
 }
 
 // ---------------- 已知明文求解: 数据结构 ----------------
-static std::vector<uintptr_t> g_known;                         // 堆里所有"带 vtable 的对象"地址(明文)
+static std::vector<uintptr_t> g_known;
+static std::vector<uint32_t>  g_knownIdx;                      // 对应 UObject+0xC (InternalIndex)                         // 堆里所有"带 vtable 的对象"地址(明文)
 static std::vector<std::pair<int,uintptr_t>> g_itemArrs;       // (通过项数, 疑似 FUObjectItem 数组起点)
 
 // FUObjectItem(0x18): +0 Object*(加密)  +8 Flags(4) ClusterRootIndex(4, 通常 0/-1)  +0x10 SerialNumber(4)
@@ -455,6 +456,7 @@ static void heapFallback(uintptr_t objsHint) {
                 if (!samp.count((uintptr_t)vt)) { samp[(uintptr_t)vt] = o; sampVt[(uintptr_t)vt] = (uintptr_t)vt; }
                 objsFound++;
                 g_known.push_back(o);
+                g_knownIdx.push_back((uint32_t)(w[i + 1] >> 32));
             }
             scanEncChunkShape(w, nq, (uintptr_t)(q + off), encChunks);
             scanItemArrays(w, nq, (uintptr_t)(q + off), g_itemArrs);
@@ -506,11 +508,12 @@ static void heapFallback(uintptr_t objsHint) {
 }
 
 // ---------------- 已知明文求解 ----------------
-// 原理: 堆扫描已得到大量"真实对象地址"集合 S。真实 FUObjectItem 数组里的密文 e 满足 decode(e,K) ∈ S。
-// 对第 0 个密文 e0, 枚举 X∈S 反推 K = f^-1(e0, X), 再用同数组其它密文校验。
-// 这是解方程 + 校验, 不是猜: 错误的 K 通过 >=90% 项校验的概率可以忽略。
+// 原理: 堆扫描得到大量真实对象地址 X 及其 InternalIndex(+0xC)。真实 FUObjectItem 数组第 k 项解密后必须是
+// 一个 InternalIndex == base+k 的对象。对第 0 个密文 e0 枚举 X 反推 K, 再要求 >=90% 项同时满足
+// "解密结果∈已知对象集" 和 "index-位置 恒等于同一个 base", 单靠地址落在集合里不够 (集合很密, 会大量误报)。
 static bool keyFrom(int algo, int sh, uint64_t e, uint64_t X, uint64_t& K) {
     switch (algo) {
+        case A_PLAIN: K = 0; return true;
         case A_XOR:  K = e ^ X; return true;
         case A_ADD:  K = e - X; return true;          // decode = e - K
         case A_SUB:  K = X + e; return true;          // decode = K - e
@@ -521,19 +524,52 @@ static bool keyFrom(int algo, int sh, uint64_t e, uint64_t X, uint64_t& K) {
     return false;
 }
 
+// 导出离线分析数据: 已知对象(addr idx) + 每个候选数组的原始 item
+static void exportForOffline(const Cand& bc) {
+    NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString* pk = [doc stringByAppendingPathComponent:@"ue_known.txt"];
+    NSString* pi = [doc stringByAppendingPathComponent:@"ue_items.txt"];
+    if (FILE* f = fopen(pk.UTF8String, "w")) {
+        fprintf(f, "# base=%p slide=%p objs=%p\n", (void*)g_base, (void*)g_slide, (void*)bc.objs);
+        for (size_t i = 0; i < g_known.size(); i++)
+            fprintf(f, "%lx %x\n", (unsigned long)g_known[i], g_knownIdx[i]);
+        fclose(f);
+    }
+    if (FILE* f = fopen(pi.UTF8String, "w")) {
+        std::vector<std::pair<int,uintptr_t>> arr = g_itemArrs;
+        std::sort(arr.begin(), arr.end(),
+                  [](const std::pair<int,uintptr_t>& a, const std::pair<int,uintptr_t>& b) { return a.first > b.first; });
+        for (size_t ai = 0; ai < arr.size() && ai < 24; ai++) {
+            uint8_t raw[128 * 0x18];
+            if (!sr(arr[ai].second, raw, sizeof raw)) continue;
+            fprintf(f, "ARR %lx pass=%d\n", (unsigned long)arr[ai].second, arr[ai].first);
+            for (int k = 0; k < 128; k++) {
+                const uint64_t* q = (const uint64_t*)(raw + (size_t)k * 0x18);
+                fprintf(f, "%d %llx %llx %llx\n", k, (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2]);
+            }
+        }
+        fclose(f);
+    }
+    L(@"已导出离线数据: ue_known.txt (%zu 对象), ue_items.txt", g_known.size());
+}
+
 static bool solveKnown(const Cand& bc, Cfg& out) {
     setStatus(@"🔎 已知明文求解 key…");
     L(@"---- KNOWN-PLAINTEXT SOLVER ----");
     L(@"known objs=%zu  item-array candidates=%zu", g_known.size(), g_itemArrs.size());
     if (g_known.size() < 1000 || g_itemArrs.empty()) { L(@"数据不足, 放弃"); return false; }
+    exportForOffline(bc);
     std::sort(g_itemArrs.begin(), g_itemArrs.end(),
               [](const std::pair<int,uintptr_t>& a, const std::pair<int,uintptr_t>& b) { return a.first > b.first; });
     if (g_itemArrs.size() > 24) g_itemArrs.resize(24);
-    std::unordered_set<uintptr_t> S(g_known.begin(), g_known.end());
+    std::unordered_map<uintptr_t, uint32_t> S;
+    S.reserve(g_known.size() * 2);
+    for (size_t i = 0; i < g_known.size(); i++) S[g_known[i]] = g_knownIdx[i];
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    int totalHits = 0;
 
     struct AS { int a, s; };
-    std::vector<AS> plain = {{A_XOR,0},{A_ADD,0},{A_SUB,0},{A_NOT,0}};
+    std::vector<AS> plain = {{A_PLAIN,0},{A_XOR,0},{A_ADD,0},{A_SUB,0},{A_NOT,0}};
     std::vector<AS> rots;
     for (int n = 1; n < 64; n++) { rots.push_back({A_ROTL, n}); rots.push_back({A_ROTR, n}); }
 
@@ -549,61 +585,67 @@ static bool solveKnown(const Cand& bc, Cfg& out) {
                 if (e) { E.push_back(e); pos.push_back(k); }
             }
             if (E.size() < 12) continue;
+            { std::unordered_set<uint64_t> d(E.begin(), E.end());       // 密文本身必须各不相同
+              if (d.size() * 10 < E.size() * 9) continue; }
+
             for (const AS& al : algos) {
-                for (uintptr_t X : g_known) {
+                for (size_t xi = 0; xi < g_known.size(); xi++) {
                     uint64_t K;
-                    if (!keyFrom(al.a, al.s, E[0], (uint64_t)X, K)) break;
+                    if (!keyFrom(al.a, al.s, E[0], (uint64_t)g_known[xi], K)) break;
                     Cfg c; c.key = K; c.algo = al.a; c.shift = al.s; c.okey = K; c.objMode = 0;
-                    if (!S.count(decode((uintptr_t)E[1], c))) continue;
+                    int64_t base = (int64_t)g_knownIdx[xi] - pos[0];
+                    auto i1 = S.find(decode((uintptr_t)E[1], c));
+                    if (i1 == S.end() || (int64_t)i1->second - pos[1] != base) {
+                        if (al.a == A_PLAIN) break; else continue;
+                    }
                     size_t good = 0;
-                    for (uint64_t e : E) if (S.count(decode((uintptr_t)e, c))) good++;
-                    if (good * 10 < E.size() * 9) continue;
-
-                    L(@"  命中: algo=%s shift=%d key=0x%016llx  (%zu/%zu 项通过)  arr=%p",
-                      algoName(al.a), al.s, (unsigned long long)K, good, E.size(), (void*)P);
-
-                    // InternalIndex 位于 UObjectBase+0xC: 用它精确还原数组起点(和 chunk 编号)
-                    uintptr_t it0 = P + (uintptr_t)pos[0] * 0x18;
-                    uint32_t idx0 = 0;
-                    bool idxOK = rd(decode((uintptr_t)E[0], c) + 0xC, idx0);
-                    if (idxOK) {
-                        size_t okc = 0;
-                        for (size_t k = 0; k < E.size(); k++) {
-                            uint32_t ix = 0;
-                            if (rd(decode((uintptr_t)E[k], c) + 0xC, ix) &&
-                                ix == idx0 + (uint32_t)(pos[k] - pos[0])) okc++;
-                        }
-                        idxOK = okc * 10 >= E.size() * 8;
+                    std::unordered_set<uintptr_t> dec;
+                    for (size_t k = 0; k < E.size(); k++) {
+                        uintptr_t o = decode((uintptr_t)E[k], c);
+                        auto it = S.find(o);
+                        if (it != S.end() && (int64_t)it->second - pos[k] == base) { good++; dec.insert(o); }
                     }
+                    if (good * 10 < E.size() * 9 || dec.size() * 10 < E.size() * 9) {
+                        if (al.a == A_PLAIN) break; else continue;
+                    }
+
+                    L(@"  命中: algo=%s shift=%d key=0x%016llx  (%zu/%zu 项 index 连续)  arr=%p  firstIdx=%lld",
+                      algoName(al.a), al.s, (unsigned long long)K, good, E.size(), (void*)P, (long long)base);
+                    if (++totalHits > 12) { L(@"命中过多, 停止"); return false; }
+
                     uintptr_t A = 0; uint32_t ci = 0;
-                    if (idxOK) {
-                        ci = idx0 / 0x10000;
-                        A = it0 - (uintptr_t)(idx0 % 0x10000) * 0x18;
-                        L(@"  InternalIndex 校验通过: item0 idx=%u -> chunk %u 起点 %p", idx0, ci, (void*)A);
-                    } else {
-                        L(@"  InternalIndex(+0xC) 校验失败, 无法精确定位数组起点");
+                    if (base >= 0) {
+                        ci = (uint32_t)(base / 0x10000);
+                        A = P - (uintptr_t)(base % 0x10000) * 0x18;
+                        L(@"  数组起点(index 0 of chunk %u) = %p", ci, (void*)A);
                     }
 
-                    Cfg d = c; d.stride = 0x18; d.probe = 64;
-                    int sc = scoreCfg(bc.objs, d);                 // 先假设 chunk 指针与 item 指针同 key
+                    Cfg d2 = c; d2.stride = 0x18; d2.probe = 64;
+                    int sc = scoreCfg(bc.objs, d2);                // 假设 chunk 指针与 item 指针同算法同 key
                     if (sc >= 0) {
-                        d.score = sc; out = d;
+                        d2.score = sc; out = d2;
                         L(@"  解出: chunk 指针与 object 指针共用 key=0x%016llx algo=%s", (unsigned long long)K, algoName(al.a));
                         return true;
                     }
-                    if (A && al.a == A_XOR) {
-                        uint64_t encc = 0, Kc = 0;
-                        if (rd(bc.objs + (uintptr_t)ci * 8, encc) && keyFrom(A_XOR, 0, encc, (uint64_t)A, Kc)) {
-                            d.key = Kc; d.okey = K; d.objMode = 2;
-                            sc = scoreCfg(bc.objs, d);
+                    uint64_t encc = 0, Kc = 0;
+                    if (A && rd(bc.objs + (uintptr_t)ci * 8, encc)) {
+                        if (al.a == A_PLAIN) {
+                            keyFrom(A_XOR, 0, encc, (uint64_t)A, Kc);
+                            d2.algo = A_XOR; d2.key = Kc; d2.objMode = 3;
+                            sc = scoreCfg(bc.objs, d2);
+                            L(@"  object 指针明文; chunk XOR key=0x%016llx score=%d", (unsigned long long)Kc, sc);
+                            if (sc >= 0) { d2.score = sc; out = d2; return true; }
+                        } else if (al.a == A_XOR) {
+                            keyFrom(A_XOR, 0, encc, (uint64_t)A, Kc);
+                            d2.key = Kc; d2.okey = K; d2.objMode = 2;
+                            sc = scoreCfg(bc.objs, d2);
                             L(@"  chunk key=0x%016llx  object key=0x%016llx  score=%d", (unsigned long long)Kc, (unsigned long long)K, sc);
-                            if (sc >= 0) { d.score = sc; out = d; return true; }
-                        }
-                    } else if (A) {
-                        uint64_t encc = 0, Kc = 0;
-                        if (rd(bc.objs + (uintptr_t)ci * 8, encc) && keyFrom(al.a, al.s, encc, (uint64_t)A, Kc))
-                            L(@"  非 XOR: chunk key=0x%016llx  object key=0x%016llx (本程序暂无法自动组合, 请人工核对)",
+                            if (sc >= 0) { d2.score = sc; out = d2; return true; }
+                        } else {
+                            keyFrom(al.a, al.s, encc, (uint64_t)A, Kc);
+                            L(@"  非 XOR: chunk key=0x%016llx  object key=0x%016llx (暂无法自动组合, 请人工核对)",
                               (unsigned long long)Kc, (unsigned long long)K);
+                        }
                     }
                 }
                 if (CFAbsoluteTimeGetCurrent() - t0 > 120) { L(@"求解超时"); return false; }
