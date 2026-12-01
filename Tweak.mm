@@ -1,80 +1,27 @@
-// dumper.mm — UE5 iOS Dumper v2
-// - หา GUObjectArray อัตโนมัติใน __DATA (ไม่ hard-code offset ของ array)
-// - ถอดรหัส chunk: ปกติ -> คีย์ XOR ที่รู้ -> (fallback) โหวตหาคีย์เอง
-// - หา FNamePool (GNames) แล้วแปลงชื่อ: ออก Class / Outer.Name เต็ม ๆ
-// - เมนูลอย: ปุ่มลากได้ + แผงลากได้ + เปิด/ปิดแบบ animation ไม่บังเกม
-// - ส่งออกหลายไฟล์ไปแอป Files (document picker) + แชร์
-//
-// Build: -std=gnu++17 -fobjc-arc   (Foundation, UIKit)
-
+// dumper.mm — 在 __DATA 段内扫描 GUObjectArray 结构（不依赖任何硬编码偏移）
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/mach.h>
-#include <sys/mman.h>
-#include <string.h>
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <algorithm>
-#include <atomic>
-#include <functional>
 
-// =====================================================================
-//  CONFIG — เฉพาะเกม/บิลด์นี้ (แก้ตรงนี้ถ้าเกมอัปเดต)
-// =====================================================================
-// คีย์ XOR ที่ใช้ถอดรหัส chunk pointer (static address ตาม IDA/Ghidra base 0x100000000)
-// ตั้งเป็น 0 ถ้าไม่ต้องการใช้ (จะไปใช้ auto-recover แทน)
-static const uintptr_t kKey1Static = 0x1062aeee8;
-static const uintptr_t kKey2Static = 0x1062aeee0;
-// UObjectBase layout
-static const uint32_t kOffIndex = 0xC;
-static const uint32_t kOffClass = 0x10;
-static const uint32_t kOffName  = 0x18;   // FName: ComparisonIndex(+0) Number(+4)
-static const uint32_t kOffOuter = 0x20;
-
-// =====================================================================
-//  STATE
-// =====================================================================
-static intptr_t  g_slide = 0;
-static uintptr_t g_base = 0, g_imgLo = 0, g_imgHi = 0;
-static NSMutableString* g_log = nil;
-static NSObject* g_lock = nil;
-static FILE* g_logfp = NULL;
-static NSString* g_docs = nil;
-static std::atomic<bool> g_cancel(false), g_running(false), g_finished(false);
-static NSString* g_stage = @"พร้อม";
-static volatile double g_frac = 0;
-static CFAbsoluteTime g_stageT0 = 0, g_runT0 = 0, g_runDur = 0;
-static uint8_t* g_sbuf = NULL;
-static size_t g_sbufN = 0;
-static double g_wDone = 0, g_wTotal = 0;
+static uintptr_t g_base = 0;
+static uint64_t  g_ptrKey = 0;
+static FILE* g_fp = NULL;
+static NSMutableString* g_out = nil;
 
 static void L(NSString* fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString* s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    if (g_logfp) { fprintf(g_logfp, "%s\n", s.UTF8String); fflush(g_logfp); }
-    if (g_lock && g_log) {
-        @synchronized(g_lock) {
-            [g_log appendString:s]; [g_log appendString:@"\n"];
-            if (g_log.length > 200000) [g_log deleteCharactersInRange:NSMakeRange(0, g_log.length - 120000)];
-        }
-    }
+    if (g_fp) { fprintf(g_fp, "%s\n", s.UTF8String); fflush(g_fp); }
+    if (g_out) { [g_out appendString:s]; [g_out appendString:@"\n"]; }
 }
-static NSString* logSnapshot(void) {
-    if (!g_lock || !g_log) return @"";
-    @synchronized(g_lock) { return [g_log copy]; }
-}
-static void stageBegin(NSString* name) {
-    @synchronized([NSNull null]) { g_stage = [name copy]; g_frac = 0; g_stageT0 = CFAbsoluteTimeGetCurrent(); }
-}
-static void stageProg(double f) { g_frac = f < 0 ? 0 : (f > 1 ? 1 : f); }
 
-// =====================================================================
-//  MEMORY HELPERS
-// =====================================================================
 static inline bool sr(uintptr_t a, void* d, size_t n) {
     if (!a || a < 0x100000000ULL || (a >> 48) != 0) return false;
     vm_size_t got = 0;
@@ -82,914 +29,259 @@ static inline bool sr(uintptr_t a, void* d, size_t n) {
                              (vm_address_t)d, &got) == KERN_SUCCESS && got == (vm_size_t)n;
 }
 template <class T> static inline bool rd(uintptr_t a, T& v) { return sr(a, &v, sizeof(T)); }
-static inline bool isHeap(uint64_t v) { return v > 0x100000000ULL && (v >> 48) == 0 && (v & 7) == 0; }
-
-static double totalRW(void) {
-    double t = 0; vm_address_t a = 0;
-    while (true) {
-        vm_size_t sz = 0; vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t o;
-        if (vm_region_64(mach_task_self(), &a, &sz, VM_REGION_BASIC_INFO_64,
-                         (vm_region_info_t)&info, &c, &o) != KERN_SUCCESS) break;
-        if ((info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE) &&
-            sz >= 0x1000 && sz <= (vm_size_t)0x40000000) t += sz;
-        a += sz;
-    }
-    return t;
-}
-
-static void ensureScanBuf(void) {
-    if (g_sbuf) return;
-    g_sbufN = (4u << 20) + 0x1000;
-    void* p = mmap(NULL, g_sbufN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    g_sbuf = (p == MAP_FAILED) ? NULL : (uint8_t*)p;
-}
-
-// fn(addr, buf, n, lim): สแกนตำแหน่ง i < lim เท่านั้น (ส่วนที่เหลือ = overlap กันโครงสร้างคาบเกี่ยว)
-typedef std::function<void(uintptr_t, const uint8_t*, size_t, size_t)> ScanFn;
-
-static void walkRange(uintptr_t lo, uintptr_t hi, size_t overlap, const ScanFn& fn) {
-    ensureScanBuf();
-    if (!g_sbuf) return;
-    const uintptr_t STEP = 4u << 20;
-    uintptr_t bLo = (uintptr_t)g_sbuf, bHi = bLo + g_sbufN;
-    for (uintptr_t a = lo; a < hi && !g_cancel; a += STEP) {
-        size_t span = (size_t)std::min<uintptr_t>(STEP, hi - a);
-        size_t n = (size_t)std::min<uintptr_t>(span + overlap, hi - a);
-        g_wDone += span;
-        if (g_wTotal > 0) stageProg(g_wDone / g_wTotal);
-        if (a < bHi && a + n > bLo) continue;                  // ไม่สแกน buffer ของตัวเอง
-        vm_size_t got = 0;
-        kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)g_sbuf, &got);
-        if (kr != KERN_SUCCESS && n > span) {
-            n = span; got = 0;
-            kr = vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)g_sbuf, &got);
-        }
-        if (kr != KERN_SUCCESS) continue;
-        size_t g = (size_t)got;
-        fn(a, g_sbuf, g, std::min(span, g));
-    }
-}
-
-static void walkRW(size_t overlap, const ScanFn& fn) {
-    g_wTotal = totalRW(); g_wDone = 0;
-    vm_address_t addr = 0;
-    while (!g_cancel) {
-        vm_size_t size = 0; vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64; mach_port_t obj;
-        if (vm_region_64(mach_task_self(), &addr, &size, VM_REGION_BASIC_INFO_64,
-                         (vm_region_info_t)&info, &cnt, &obj) != KERN_SUCCESS) break;
-        bool rw = (info.protection & VM_PROT_READ) && (info.protection & VM_PROT_WRITE);
-        if (rw && size >= 0x1000 && size <= (vm_size_t)0x40000000)
-            walkRange((uintptr_t)addr, (uintptr_t)addr + size, overlap, fn);
-        addr += size;
-    }
-}
-
-static void imageRange(void) {
-    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
-    g_imgLo = (uintptr_t)-1; g_imgHi = 0;
-    const uint8_t* p = (const uint8_t*)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const struct load_command* lc = (const struct load_command*)p;
-        if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
-            if (sg->vmsize && strcmp(sg->segname, "__PAGEZERO") != 0) {
-                uintptr_t a = (uintptr_t)(sg->vmaddr + g_slide), b = a + (uintptr_t)sg->vmsize;
-                if (a < g_imgLo) g_imgLo = a;
-                if (b > g_imgHi) g_imgHi = b;
-            }
-        }
-        p += lc->cmdsize;
-    }
-}
-
-typedef std::pair<uintptr_t, uintptr_t> Range;
-static void dataSegments(std::vector<Range>& v) {
-    const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
-    const uint8_t* p = (const uint8_t*)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        const struct load_command* lc = (const struct load_command*)p;
-        if (lc->cmd == LC_SEGMENT_64) {
-            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
-            if (strcmp(sg->segname, "__DATA") == 0 || strcmp(sg->segname, "__DATA_DIRTY") == 0) {
-                uintptr_t a = (uintptr_t)(sg->vmaddr + g_slide);
-                v.push_back(Range(a, a + (uintptr_t)sg->vmsize));
-            }
-        }
-        p += lc->cmdsize;
-    }
-}
-
-// =====================================================================
-//  1) GUObjectArray
-// =====================================================================
-struct GUA { uintptr_t addr = 0, objs = 0; uint32_t max = 0, num = 0, maxCh = 0, numCh = 0; };
-
-static bool findGUObjectArray(GUA& out) {
-    stageBegin(@"หา GUObjectArray");
-    std::vector<Range> segs; dataSegments(segs);
-    if (segs.empty()) { L(@"!! ไม่เจอ __DATA"); return false; }
-    g_wDone = 0; g_wTotal = 0;
-    for (auto& s : segs) g_wTotal += (double)(s.second - s.first);
-    int hits = 0;
-    for (auto& s : segs) {
-        L(@"__DATA %p - %p (%.1f MB)", (void*)s.first, (void*)s.second, (double)(s.second - s.first) / 1048576.0);
-        walkRange(s.first, s.second, 0x40, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
-            for (size_t off = 0; off < lim && off + 0x38 <= n; off += 8) {
-                uintptr_t objs = *(const uintptr_t*)(b + off + 0x10);
-                if (!isHeap(objs)) continue;
-                uint32_t mx = *(const uint32_t*)(b + off + 0x20);
-                uint32_t nm = *(const uint32_t*)(b + off + 0x24);
-                uint32_t mc = *(const uint32_t*)(b + off + 0x28);
-                uint32_t nc = *(const uint32_t*)(b + off + 0x2C);
-                if (nm < 5000 || nm > 4000000) continue;
-                if (mx < nm || mx > 4000000 || (mx % 0x10000)) continue;
-                if (mc != mx / 0x10000) continue;
-                if (nc != (nm + 0xFFFF) / 0x10000) continue;
-                hits++;
-                L(@"HIT __DATA+0x%lx  Objs=%p Max=%u Num=%u MaxCh=%u NumCh=%u",
-                  (unsigned long)(a + off - g_base), (void*)objs, mx, nm, mc, nc);
-                if (!out.addr) { out.addr = a + off; out.objs = objs; out.max = mx; out.num = nm; out.maxCh = mc; out.numCh = nc; }
-            }
-        });
-    }
-    L(@"candidates = %d", hits);
-    if (!out.addr) { L(@"!! GUObjectArray not found"); return false; }
-    return true;
-}
-
-// ---- ถอดรหัส chunk ----
-static bool decodeKnown(uintptr_t enc, uintptr_t& real) {
-    if (!kKey1Static || !kKey2Static) return false;
-    uint64_t k1 = 0, k2 = 0;
-    if (!rd((uintptr_t)(kKey1Static + (uintptr_t)g_slide), k1)) return false;
-    if (!rd((uintptr_t)(kKey2Static + (uintptr_t)g_slide), k2)) return false;
-    real = (uintptr_t)(enc ^ k1 ^ k2);
-    return true;
-}
-
-static int itemScore(uintptr_t c0, uint64_t stride) {
-    uint8_t b[0x20 * 24];
-    if (!sr(c0, b, (size_t)(stride * 24))) return -1;
-    int ok = 0;
-    for (int k = 0; k < 24; k++) {
-        uint64_t o = *(uint64_t*)(b + k * stride);
-        if (!isHeap(o)) continue;
-        uintptr_t vt = 0;
-        if (rd((uintptr_t)o, vt) && vt >= g_imgLo && vt < g_imgHi) ok++;
-    }
-    return ok;
-}
-static uint64_t detectStride(uintptr_t c0) {
-    const uint64_t cand[3] = {0x18, 0x10, 0x20};
-    int best = -1; uint64_t bs = 0x18;
-    for (int i = 0; i < 3; i++) {
-        int s = itemScore(c0, cand[i]);
-        L(@"  stride 0x%llx score=%d", (unsigned long long)cand[i], s);
-        if (s > best) { best = s; bs = cand[i]; }
-    }
-    return bs;
-}
-
-typedef std::unordered_map<uintptr_t, int> VoteMap;
-static std::vector<std::pair<uintptr_t, int>> topVotes(const VoteMap& m, int minV, size_t maxN) {
-    std::vector<std::pair<uintptr_t, int>> v;
-    for (auto& kv : m) if (kv.second >= minV) v.push_back(kv);
-    std::sort(v.begin(), v.end(), [](const std::pair<uintptr_t, int>& a, const std::pair<uintptr_t, int>& b) { return a.second > b.second; });
-    if (v.size() > maxN) v.resize(maxN);
-    return v;
-}
-
-// fallback: เมื่อไม่รู้คีย์ — หา chunk จริงในหน่วยความจำด้วยการโหวต แล้วเทียบกับค่าที่ถูกเข้ารหัส
-static bool recoverChunks(const GUA& g, const std::vector<uintptr_t>& enc,
-                          std::vector<uintptr_t>& chunks, uint64_t& stride) {
-    const uint64_t cand[2] = {0x18, 0x10};
-    for (int si = 0; si < 2 && !g_cancel; si++) {
-        uint64_t st = cand[si];
-        VoteMap votes[2];
-        stageBegin([NSString stringWithFormat:@"สแกนหา chunk (stride 0x%llx)", (unsigned long long)st]);
-        walkRW((size_t)st * 4, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
-            for (size_t i = 0; i < lim && i + st * 4 <= n; i += 8) {
-                uintptr_t o[4]; bool good = true;
-                for (int k = 0; k < 4; k++) {
-                    o[k] = *(const uintptr_t*)(b + i + k * st);
-                    if (!isHeap(o[k])) { good = false; break; }
-                }
-                if (!good) continue;
-                uint32_t idx[4]; bool d = true;
-                for (int k = 0; k < 4; k++) {
-                    uint8_t hb[0x14];
-                    if (!sr(o[k], hb, sizeof hb)) { d = false; break; }
-                    idx[k] = *(uint32_t*)(hb + kOffIndex);
-                }
-                if (!d || idx[0] >= g.max) continue;
-                if (idx[1] != idx[0] + 1 || idx[2] != idx[0] + 2 || idx[3] != idx[0] + 3) continue;
-                uint32_t ci = idx[0] >> 16;
-                if (ci > 1) continue;
-                votes[ci][a + i - (uintptr_t)(idx[0] & 0xFFFF) * st]++;
-            }
-        });
-        auto t0 = topVotes(votes[0], 20, 400), t1 = topVotes(votes[1], 3, 400);
-        L(@"  stride 0x%llx: chunk0 cand=%zu chunk1 cand=%zu", (unsigned long long)st, t0.size(), t1.size());
-        if (g.numCh >= 2 && enc[0] && enc[1]) {
-            for (auto& x : t0) for (auto& y : t1) {
-                int mode = 0; uintptr_t K = 0;
-                if ((uintptr_t)(y.first - x.first) == (uintptr_t)(enc[1] - enc[0])) { mode = 1; K = enc[0] - x.first; }
-                else if ((x.first ^ y.first) == (enc[0] ^ enc[1])) { mode = 2; K = enc[0] ^ x.first; }
-                if (!mode) continue;
-                L(@"!!! KEY FOUND mode=%s K=0x%llx", mode == 1 ? "ADD(enc=real+K)" : "XOR(enc=real^K)", (unsigned long long)K);
-                for (uint32_t c = 0; c < g.numCh; c++) chunks[c] = mode == 1 ? enc[c] - K : (enc[c] ^ K);
-                stride = st;
-                return true;
-            }
-        }
-        auto top = topVotes(votes[0], 30000, 1);
-        if (!top.empty()) {
-            L(@"  ใช้ chunk0 ที่โหวตสูง %p (chunk อื่นอาจขาด)", (void*)top[0].first);
-            chunks[0] = top[0].first; stride = st;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool resolveChunks(const GUA& g, std::vector<uintptr_t>& chunks, uint64_t& stride) {
-    stageBegin(@"ถอดรหัส chunk");
-    uint32_t n = g.numCh;
-    chunks.assign(n, 0);
-    std::vector<uintptr_t> enc(n, 0);
-    bool plain = true;
-    for (uint32_t c = 0; c < n; c++) {
-        if (!rd(g.objs + (uintptr_t)c * 8, enc[c])) enc[c] = 0;
-        if (!isHeap(enc[c])) plain = false;
-    }
-    bool ok = false;
-    if (plain) { chunks = enc; ok = true; L(@"chunk table: plain pointers"); }
-    else {
-        L(@"chunk pointer ไม่ปกติ (เข้ารหัส) -> ลองคีย์ XOR ที่รู้");
-        bool all = (kKey1Static && kKey2Static);
-        for (uint32_t c = 0; c < n && all; c++)
-            if (!decodeKnown(enc[c], chunks[c]) || !isHeap(chunks[c])) all = false;
-        if (all) { ok = true; L(@"ถอดรหัสด้วยคีย์ที่รู้สำเร็จ (%u chunks)", n); }
-        else {
-            chunks.assign(n, 0);
-            L(@"คีย์ที่รู้ใช้ไม่ได้ -> auto-recover");
-            if (g.max) {
-                uint64_t s2 = 0x18;
-                ok = recoverChunks(g, enc, chunks, s2);
-                if (ok) { stride = s2; L(@"chunk0 = %p stride=0x%llx", (void*)chunks[0], (unsigned long long)stride); return true; }
-            }
-        }
-    }
-    if (!ok || !chunks[0]) return false;
-    L(@"chunk0 = %p", (void*)chunks[0]);
-    stride = detectStride(chunks[0]);
-    L(@"ใช้ FUObjectItem stride = 0x%llx", (unsigned long long)stride);
-    return true;
-}
-
-struct Obj { uint32_t idx; uintptr_t addr, cls, outer; uint32_t nameIdx, nameNum; };
-
-static void enumerateObjects(const GUA& g, const std::vector<uintptr_t>& chunks, uint64_t stride, std::vector<Obj>& objs) {
-    stageBegin(@"ดึง objects");
-    objs.reserve(g.num);
-    std::vector<uint8_t> cbuf;
-    for (uint32_t ci = 0; ci < g.numCh && ci < chunks.size() && !g_cancel; ci++) {
-        stageProg((double)ci / g.numCh);
-        if (!chunks[ci]) continue;
-        uint32_t first = ci << 16;
-        if (g.num <= first) break;
-        uint32_t cnt = std::min<uint32_t>(0x10000, g.num - first);
-        cbuf.assign((size_t)cnt * stride, 0);
-        if (!sr(chunks[ci], cbuf.data(), cbuf.size())) { L(@"  chunk %u อ่านไม่ได้ @%p", ci, (void*)chunks[ci]); continue; }
-        for (uint32_t k = 0; k < cnt; k++) {
-            uint64_t o = *(uint64_t*)(cbuf.data() + (size_t)k * stride);
-            if (!isHeap(o)) continue;
-            uint8_t b[0x28];
-            if (!sr((uintptr_t)o, b, sizeof b)) continue;
-            Obj ob;
-            ob.idx = first + k; ob.addr = (uintptr_t)o;
-            ob.cls = *(uintptr_t*)(b + kOffClass);
-            ob.nameIdx = *(uint32_t*)(b + kOffName);
-            ob.nameNum = *(uint32_t*)(b + kOffName + 4);
-            ob.outer = *(uintptr_t*)(b + kOffOuter);
-            objs.push_back(ob);
-        }
-    }
-    L(@"objects = %zu", objs.size());
-}
-
-// =====================================================================
-//  2) FNamePool (GNames)
-// =====================================================================
-struct NamePool { std::vector<uintptr_t> blocks; int shift = 6; uintptr_t arrayAddr = 0; bool ok = false; };
-static NamePool g_np;
-
-// block0 ขึ้นต้นด้วย entry "None" ตามด้วย "ByteProperty" เสมอ
-static bool sigAt(uintptr_t blk, int& shift) {
-    uint8_t t[20];
-    if (!sr(blk, t, sizeof t)) return false;
-    if (memcmp(t + 2, "None", 4) != 0 || memcmp(t + 8, "ByteProperty", 12) != 0) return false;
-    uint16_t h0 = *(uint16_t*)t, h1 = *(uint16_t*)(t + 6);
-    if ((h0 >> 6) == 4 && (h1 >> 6) == 12) { shift = 6; return true; }   // UE5 / 4.25+
-    if ((h0 >> 1) == 4 && (h1 >> 1) == 12) { shift = 1; return true; }   // UE4 เก่า
-    return false;
-}
-
-static bool findNamePool(void) {
-    stageBegin(@"หา GNames (FNamePool)");
-    std::vector<Range> segs; dataSegments(segs);
-    g_wDone = 0; g_wTotal = 0;
-    for (auto& s : segs) g_wTotal += (double)(s.second - s.first);
-    struct Hit { uintptr_t at, blk; int shift; };
-    std::vector<Hit> hits;
-    for (auto& s : segs) {
-        uintptr_t lastQ = 0;
-        walkRange(s.first, s.second, 0, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
-            for (size_t off = 0; off + 8 <= n && off < lim; off += 8) {
-                uintptr_t q = *(const uintptr_t*)(b + off);
-                if (!isHeap(q) || q == lastQ || (q & 0xF)) continue;
-                lastQ = q;
-                int sh = 0;
-                if (sigAt(q, sh) && hits.size() < 32) { Hit h = {a + off, q, sh}; hits.push_back(h); }
-            }
-        });
-    }
-    if (!hits.empty()) {
-        int best = -1; size_t bi = 0;
-        for (size_t i = 0; i < hits.size(); i++) {
-            int c = 0;
-            for (int k = 0; k < 8192; k++) { uintptr_t v = 0; if (!rd(hits[i].at + (uintptr_t)k * 8, v) || !isHeap(v)) break; c++; }
-            L(@"GNames cand: Blocks[] @%p (image+0x%lx) block0=%p followers=%d", (void*)hits[i].at, (unsigned long)(hits[i].at - g_base), (void*)hits[i].blk, c);
-            if (c > best) { best = c; bi = i; }
-        }
-        g_np.arrayAddr = hits[bi].at; g_np.shift = hits[bi].shift;
-        for (int k = 0; k < 8192; k++) {
-            uintptr_t v = 0;
-            if (!rd(hits[bi].at + (uintptr_t)k * 8, v) || !isHeap(v)) break;
-            g_np.blocks.push_back(v);
-        }
-        g_np.ok = true;
-        L(@"GNames OK: %zu blocks, header shift=%d", g_np.blocks.size(), g_np.shift);
-        return true;
-    }
-    // fallback: หา block0 ใน heap (ได้เฉพาะชื่อ index < 65536)
-    L(@"GNames: ไม่เจอ Blocks[] ใน __DATA -> สแกน heap หา block0");
-    stageBegin(@"สแกน heap หา FNamePool block0");
-    std::vector<uintptr_t> cands;
-    walkRW(0x20, [&](uintptr_t a, const uint8_t* b, size_t n, size_t lim) {
-        for (size_t off = 0; off + 20 <= n && off < lim; off += 8) {
-            if (b[off + 2] != 'N' || b[off + 3] != 'o' || b[off + 4] != 'n' || b[off + 5] != 'e') continue;
-            if (memcmp(b + off + 8, "ByteProperty", 12) != 0) continue;
-            if (cands.size() < 16) cands.push_back(a + off);
-        }
-    });
-    for (uintptr_t c : cands) {
-        int sh = 0;
-        if (sigAt(c, sh)) {
-            g_np.blocks.assign(1, c); g_np.shift = sh; g_np.ok = true;
-            L(@"GNames block0 = %p (เฉพาะ block 0, ชื่อ index >= 0x10000 จะไม่ถูกแปลง)", (void*)c);
-            return true;
-        }
-    }
-    L(@"!! ไม่เจอ GNames — จะออกเป็น N<index> แทนชื่อ");
-    return false;
-}
-
-static bool readName(uint32_t idx, std::string& out) {
-    if (!g_np.ok) return false;
-    uint32_t b = idx >> 16, o = idx & 0xFFFF;
-    if (b >= g_np.blocks.size() || !g_np.blocks[b]) return false;
-    uintptr_t a = g_np.blocks[b] + (uintptr_t)o * 2;
-    uint16_t h = 0;
-    if (!rd(a, h)) return false;
-    bool wide = h & 1;
-    uint32_t len = h >> g_np.shift;
-    if (len == 0 || len > 1024) return false;
-    if (wide) {
-        std::vector<uint16_t> w(len);
-        if (!sr(a + 2, w.data(), (size_t)len * 2)) return false;
-        NSString* ns = [[NSString alloc] initWithCharacters:(const unichar*)w.data() length:len];
-        const char* u = ns.UTF8String;
-        out = u ? u : "";
-    } else {
-        out.assign(len, 0);
-        if (!sr(a + 2, &out[0], len)) return false;
-    }
-    return true;
-}
-
-static size_t dumpAllNames(NSString* path) {
-    FILE* f = fopen(path.UTF8String, "w");
-    if (!f) return 0;
-    size_t total = 0;
-    const size_t BS = 0x20000;
-    std::vector<uint8_t> buf(BS);
-    for (size_t b = 0; b < g_np.blocks.size() && !g_cancel; b++) {
-        stageProg((double)b / g_np.blocks.size());
-        if (!g_np.blocks[b] || !sr(g_np.blocks[b], buf.data(), BS)) continue;
-        size_t off = 0;
-        while (off + 2 <= BS) {
-            uint16_t h = *(uint16_t*)(buf.data() + off);
-            uint32_t len = h >> g_np.shift; bool wide = h & 1;
-            if (!len) break;
-            size_t bytes = (size_t)len * (wide ? 2 : 1);
-            if (off + 2 + bytes > BS) break;
-            uint32_t idx = (uint32_t)((b << 16) | (off / 2));
-            if (wide) {
-                NSString* ns = [[NSString alloc] initWithCharacters:(const unichar*)(buf.data() + off + 2) length:len];
-                fprintf(f, "%u\t%s\n", idx, ns.UTF8String ? ns.UTF8String : "");
-            } else {
-                fprintf(f, "%u\t%.*s\n", idx, (int)len, (const char*)(buf.data() + off + 2));
-            }
-            off += (2 + bytes + 1) & ~(size_t)1;
-            total++;
-        }
-    }
-    fclose(f);
-    return total;
-}
-
-// =====================================================================
-//  3) เขียนไฟล์ผลลัพธ์
-// =====================================================================
-static NSString* docPath(NSString* n) { return [g_docs stringByAppendingPathComponent:n]; }
-
-static void writeOutputs(const GUA& g, uint64_t stride, const std::vector<Obj>& objs) {
-    std::unordered_map<uintptr_t, uint32_t> pos; pos.reserve(objs.size() * 2);
-    for (size_t i = 0; i < objs.size(); i++) pos[objs[i].addr] = (uint32_t)i;
-
-    std::unordered_map<uint32_t, std::string> cache; cache.reserve(1 << 16);
-    auto baseName = [&](uint32_t idx) -> const std::string& {
-        auto it = cache.find(idx);
-        if (it != cache.end()) return it->second;
-        std::string s;
-        if (!readName(idx, s)) { char t[24]; snprintf(t, sizeof t, "N%08x", idx); s = t; }
-        return cache.emplace(idx, std::move(s)).first->second;
-    };
-    auto nm = [&](uint32_t idx, uint32_t num) -> std::string {
-        std::string s = baseName(idx);
-        if (num) s += "_" + std::to_string(num - 1);
-        return s;
-    };
-    auto fullPath = [&](const Obj& o) -> std::string {
-        std::string s = nm(o.nameIdx, o.nameNum);
-        uintptr_t cur = o.outer; int depth = 0;
-        while (cur && depth++ < 24) {
-            auto it = pos.find(cur);
-            if (it == pos.end()) { s = "?." + s; break; }
-            const Obj& p = objs[it->second];
-            s = nm(p.nameIdx, p.nameNum) + "." + s;
-            cur = p.outer;
-        }
-        return s;
-    };
-    auto clsName = [&](uintptr_t c) -> std::string {
-        auto it = pos.find(c);
-        if (it == pos.end()) return "?";
-        return nm(objs[it->second].nameIdx, objs[it->second].nameNum);
-    };
-
-    // ---- ue_objects.txt ----
-    stageBegin(@"เขียน ue_objects.txt");
-    std::unordered_map<uintptr_t, int> hist;
-    {
-        FILE* f = fopen(docPath(@"ue_objects.txt").UTF8String, "w");
-        if (f) {
-            for (size_t i = 0; i < objs.size() && !g_cancel; i++) {
-                const Obj& o = objs[i];
-                if ((i & 0x3FFF) == 0) stageProg((double)i / objs.size());
-                hist[o.cls]++;
-                fprintf(f, "[%06u] 0x%lx  %s  %s\n", o.idx, (unsigned long)o.addr, clsName(o.cls).c_str(), fullPath(o).c_str());
-            }
-            fclose(f);
-        }
-    }
-    // ---- ue_classes.txt ----
-    {
-        std::vector<std::pair<uintptr_t, int>> v(hist.begin(), hist.end());
-        std::sort(v.begin(), v.end(), [](const std::pair<uintptr_t, int>& a, const std::pair<uintptr_t, int>& b) { return a.second > b.second; });
-        FILE* f = fopen(docPath(@"ue_classes.txt").UTF8String, "w");
-        if (f) {
-            for (auto& kv : v) fprintf(f, "%d\t%s\t0x%lx\n", kv.second, clsName(kv.first).c_str(), (unsigned long)kv.first);
-            fclose(f);
-        }
-        L(@"classes = %zu  (ดู ue_classes.txt)", v.size());
-        for (size_t i = 0; i < v.size() && i < 15; i++)
-            L(@"  %6d  %s", v[i].second, clsName(v[i].first).c_str());
-    }
-    // ---- ue_names.txt ----
-    if (g_np.ok && !g_cancel) {
-        stageBegin(@"เขียน ue_names.txt");
-        size_t n = dumpAllNames(docPath(@"ue_names.txt"));
-        L(@"names = %zu", n);
-    }
-    // ---- ue_offsets.txt ----
-    {
-        NSMutableString* s = [NSMutableString string];
-        [s appendFormat:@"image base (runtime) = 0x%lx\nASLR slide = 0x%lx\n", (unsigned long)g_base, (unsigned long)g_slide];
-        [s appendFormat:@"\n[GUObjectArray]\n  runtime = 0x%lx\n  RVA     = 0x%lx   (IDA/Ghidra = 0x%lx)\n",
-         (unsigned long)g.addr, (unsigned long)(g.addr - g_base), (unsigned long)(g.addr - g_slide)];
-        [s appendFormat:@"  Objects(+0x10) = 0x%lx  Max=%u Num=%u NumChunks=%u\n  FUObjectItem stride = 0x%llx\n",
-         (unsigned long)g.objs, g.max, g.num, g.numCh, (unsigned long long)stride];
-        [s appendFormat:@"  chunk key1 = 0x%lx  key2 = 0x%lx (static)\n", (unsigned long)kKey1Static, (unsigned long)kKey2Static];
-        if (g_np.ok) {
-            [s appendFormat:@"\n[GNames / FNamePool]\n  Blocks[] runtime = 0x%lx\n", (unsigned long)g_np.arrayAddr];
-            if (g_np.arrayAddr >= g_imgLo && g_np.arrayAddr < g_imgHi)
-                [s appendFormat:@"  RVA = 0x%lx   (IDA/Ghidra = 0x%lx)\n", (unsigned long)(g_np.arrayAddr - g_base), (unsigned long)(g_np.arrayAddr - g_slide)];
-            [s appendFormat:@"  blocks = %zu   entry header len shift = %d\n  stride = 2, BlockOffsetBits = 16\n", g_np.blocks.size(), g_np.shift];
-        } else [s appendString:@"\n[GNames] not found\n"];
-        [s appendFormat:@"\n[UObject offsets]\n  Index=0x%x Class=0x%x Name=0x%x Outer=0x%x\n", kOffIndex, kOffClass, kOffName, kOffOuter];
-        [s writeToFile:docPath(@"ue_offsets.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        L(@"%@", s);
-    }
-}
+static inline bool isHeap(uintptr_t v) { return v > 0x100000000ULL && (v >> 48) == 0 && (v & 7) == 0; }
 
 static void runDump(void) {
     @autoreleasepool {
-        g_cancel = false;
-        @synchronized(g_lock) { [g_log setString:@""]; }
-        if (g_logfp) fclose(g_logfp);
-        g_logfp = fopen(docPath(@"ue_dump.txt").UTF8String, "w");
         g_base = (uintptr_t)_dyld_get_image_header(0);
-        g_slide = _dyld_get_image_vmaddr_slide(0);
-        imageRange();
-        g_np = NamePool();
-        L(@"=== UE DUMP v2  base=%p slide=0x%lx ===", (void*)g_base, (unsigned long)g_slide);
+        const struct mach_header_64* mh = (const struct mach_header_64*)_dyld_get_image_header(0);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+        L(@"=== SCAN DUMP  base=%p ===", (void*)g_base);
 
-        GUA g;
-        if (!findGUObjectArray(g) || g_cancel) goto finish;
+        uintptr_t dStart = 0, dEnd = 0;
+        const uint8_t* p = (const uint8_t*)(mh + 1);
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            const struct load_command* lc = (const struct load_command*)p;
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                if (strncmp(sg->segname, "__DATA", 6) == 0 && strcmp(sg->segname, "__DATA_CONST") != 0
+                    && strcmp(sg->segname, "__DATA_DIRTY") != 0) {
+                    dStart = (uintptr_t)(sg->vmaddr + slide);
+                    dEnd = dStart + (uintptr_t)sg->vmsize;
+                }
+            }
+            p += lc->cmdsize;
+        }
+        L(@"__DATA %p - %p  (%.1f MB)", (void*)dStart, (void*)dEnd,
+          (double)(dEnd - dStart) / 1048576.0);
+        if (!dStart || dEnd <= dStart) { L(@"!! no __DATA"); return; }
+
+        size_t sz = (size_t)(dEnd - dStart);
+        std::vector<uint8_t> buf(sz, 0);
+        for (size_t off = 0; off < sz; ) {
+            size_t chunk = std::min<size_t>(1u << 20, sz - off);
+            vm_size_t got = 0;
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(dStart + off),
+                                  (vm_size_t)chunk, (vm_address_t)(buf.data() + off),
+                                  &got) != KERN_SUCCESS) {
+                L(@"read fail @+0x%zx", off);
+                break;
+            }
+            off += chunk;
+        }
+
+        std::string best;
+        uintptr_t bP = 0, bObjs = 0;
+        uint32_t bMx = 0, bNm = 0, bMc = 0, bNc = 0;
+        int hits = 0;
+        for (size_t off = 0; off + 0x38 <= sz; off += 8) {
+            uintptr_t objs = *(uintptr_t*)(buf.data() + off + 0x10);
+            if (!isHeap(objs)) continue;
+            uint32_t mx = *(uint32_t*)(buf.data() + off + 0x20);
+            uint32_t nm = *(uint32_t*)(buf.data() + off + 0x24);
+            uint32_t mc = *(uint32_t*)(buf.data() + off + 0x28);
+            uint32_t nc = *(uint32_t*)(buf.data() + off + 0x2C);
+            if (nm < 5000 || nm > 4000000) continue;
+            if (mx < nm || mx > 4000000) continue;
+            if (mx % 0x10000) continue;
+            if (mc != mx / 0x10000) continue;
+            if (nc != (nm + 0xFFFF) / 0x10000) continue;
+            hits++;
+            L(@"HIT __DATA+0x%zx  Objs=%p Max=%u Num=%u MaxCh=%u NumCh=%u",
+              off, (void*)objs, mx, nm, mc, nc);
+            if (!bP) { bP = dStart + off; bObjs = objs; bMx = mx; bNm = nm; bMc = mc; bNc = nc; }
+        }
+        L(@"candidates = %d", hits);
+        if (!bP) { L(@"!! GUObjectArray not found"); return; }
+
+        // ---- 破解 chunk 指针加密 ----
         {
-            std::vector<uintptr_t> chunks; uint64_t stride = 0x18;
-            if (!resolveChunks(g, chunks, stride)) { L(@"!! ถอดรหัส chunk ไม่สำเร็จ"); goto finish; }
-            if (g_cancel) goto finish;
-            findNamePool();
-            if (g_cancel) goto finish;
-            std::vector<Obj> objs;
-            enumerateObjects(g, chunks, stride, objs);
-            if (g_cancel || objs.empty()) goto finish;
-            writeOutputs(g, stride, objs);
+            uint64_t k1 = 0, k2 = 0;
+            bool okK = rd(g_base + 0x62aeee8ULL, k1) && rd(g_base + 0x62aeee0ULL, k2);
+            L(@"PTR-KEY (0x62aeee8/0x62aeee0): k1=0x%llx k2=0x%llx  (%@)",
+              (unsigned long long)k1, (unsigned long long)k2, okK ? @"read ok" : @"read fail");
+            uint64_t enc = 0;
+            if (rd(bObjs, enc)) {
+                L(@"encrypted chunk0 = 0x%llx", (unsigned long long)enc);
+                uint64_t ks[8] = {k1, k2, k1 ^ k2, ~k1, ~k2, ~(k1 ^ k2),
+                                  (uint64_t)bObjs, (uint64_t)(bObjs >> 1)};
+                const char* names[8] = {"k1","k2","k1^k2","~k1","~k2","~(k1^k2)","ObjAddr","Obj>>1"};
+                for (int i = 0; i < 8; i++) {
+                    if (!ks[i]) continue;
+                    uintptr_t r = enc ^ ks[i];
+                    if (isHeap(r)) { L(@"   DECRYPT %s -> chunk0=%p", names[i], (void*)r);
+                                     if (!g_ptrKey) g_ptrKey = ks[i]; }
+                }
+                // 也试把 enc 当成 (chunk0 ^ key) 但 key 未知: 扫描 __DATA 里的 8 字节 key 候选
+                // 约束: 解密结果必须落在 0x114000000..0x120000000 且 8 字节对齐
+                uintptr_t ds = 0, de = 0;
+                {
+                    const struct mach_header_64* m0 = (const struct mach_header_64*)_dyld_get_image_header(0);
+                    intptr_t sl3 = _dyld_get_image_vmaddr_slide(0);
+                    const uint8_t* q = (const uint8_t*)(m0 + 1);
+                    for (uint32_t i = 0; i < m0->ncmds; i++) {
+                        const struct load_command* lc = (const struct load_command*)q;
+                        if (lc->cmd == LC_SEGMENT_64) {
+                            const struct segment_command_64* sg = (const struct segment_command_64*)lc;
+                            if (!strcmp(sg->segname, "__DATA")) {
+                                ds = (uintptr_t)(sg->vmaddr + sl3);
+                                de = ds + (uintptr_t)sg->vmsize;
+                            }
+                        }
+                        q += lc->cmdsize;
+                    }
+                }
+                if (ds) {
+                    std::vector<uint8_t> db((size_t)(de - ds), 0);
+                    size_t got2 = 0;
+                    for (size_t o2 = 0; o2 < db.size(); ) {
+                        size_t ch = std::min<size_t>(1u << 20, db.size() - o2);
+                        vm_size_t g3 = 0;
+                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(ds + o2),
+                                              (vm_size_t)ch, (vm_address_t)(db.data() + o2),
+                                              &g3) != KERN_SUCCESS) break;
+                        o2 += ch; got2 = o2;
+                    }
+                    int found = 0;
+                    for (size_t o2 = 0; o2 + 8 <= got2 && found < 6; o2 += 8) {
+                        uint64_t kk = *(uint64_t*)(db.data() + o2);
+                        uintptr_t r = enc ^ kk;
+                        if (r >= 0x110000000ULL && r < 0x120000000ULL && (r & 7) == 0) {
+                            L(@"   KEY-SCAN hit: __DATA+0x%zx k=0x%llx -> chunk0=%p",
+                              o2, (unsigned long long)kk, (void*)r);
+                            found++;
+                        }
+                    }
+                    L(@"   key-scan done, found=%d", found);
+                }
+            }
         }
-    finish:
-        stageProg(1);
-        L(g_cancel ? @"=== CANCELLED ===" : @"=== DONE ===");
-        if (g_logfp) { fclose(g_logfp); g_logfp = NULL; }
-    }
-}
 
-// =====================================================================
-//  UI — เมนูลอย
-// =====================================================================
-static NSString* fmtT(double s) {
-    if (!isfinite(s) || s < 0) return @"--";
-    int t = (int)(s + 0.5);
-    return t >= 60 ? [NSString stringWithFormat:@"%d นาที %02d วิ", t / 60, t % 60]
-                   : [NSString stringWithFormat:@"%d วิ", t];
-}
-
-static NSArray<NSURL*>* outputFiles(void) {
-    NSMutableArray<NSURL*>* a = [NSMutableArray array];
-    NSArray* names = @[@"ue_offsets.txt", @"ue_classes.txt", @"ue_objects.txt", @"ue_names.txt", @"ue_dump.txt"];
-    for (NSString* n in names) {
-        NSString* p = docPath(n);
-        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) [a addObject:[NSURL fileURLWithPath:p]];
-    }
-    return a;
-}
-
-static UIButton* mkBtn(NSString* title, UIColor* bg, void (^act)(void)) {
-    UIButton* b = [UIButton buttonWithType:UIButtonTypeSystem];
-    [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    b.backgroundColor = bg;
-    b.layer.cornerRadius = 10;
-    [b addAction:[UIAction actionWithHandler:^(UIAction* a) { act(); }] forControlEvents:UIControlEventTouchUpInside];
-    [b.heightAnchor constraintEqualToConstant:38].active = YES;
-    return b;
-}
-
-// window ที่ปล่อยทัชทะลุไปที่เกมเมื่อไม่ได้แตะ UI ของเรา
-@interface UEPassWindow : UIWindow @end
-@implementation UEPassWindow
-- (UIView*)hitTest:(CGPoint)p withEvent:(UIEvent*)e {
-    UIView* v = [super hitTest:p withEvent:e];
-    if (v == self || v == self.rootViewController.view) return nil;
-    return v;
-}
-@end
-
-@interface UEMenu : NSObject
-+ (instancetype)shared;
-- (void)installWhenReady;
-@end
-
-@implementation UEMenu {
-    UEPassWindow* _win;
-    UIButton* _fab;
-    UIView* _panel;
-    UILabel* _stageLbl; UILabel* _infoLbl;
-    UIProgressView* _bar;
-    UITextView* _tv;
-    UIButton* _runBtn;
-    NSTimer* _timer;
-    BOOL _open;
-    NSUInteger _lastLen;
-    NSString* _toast; CFAbsoluteTime _toastUntil;
-    int _tries;
-}
-
-+ (instancetype)shared {
-    static UEMenu* m; static dispatch_once_t once;
-    dispatch_once(&once, ^{ m = [UEMenu new]; });
-    return m;
-}
-
-- (void)installWhenReady {
-    if (_win) return;
-    UIWindowScene* scene = nil;
-    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes) {
-        if ([sc isKindOfClass:UIWindowScene.class] && sc.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene*)sc; break;
+        // ---- 调试: chunk0 和前 4 个 item 的原始字节 ----
+        uintptr_t c0 = 0;
+        if (!rd(bObjs, c0)) L(@"!! ObjObjects 不可读");
+        else {
+            L(@"chunk0 = %p", (void*)c0);
+            for (int k = 0; k < 4; k++) {
+                uint8_t raw[0x30] = {0};
+                if (!sr(c0 + (uintptr_t)k * 0x18, raw, sizeof raw)) {
+                    L(@"  item%d (stride 0x18) 不可读", k);
+                    continue;
+                }
+                NSMutableString* hx = [NSMutableString string];
+                for (int j = 0; j < 0x18; j++) [hx appendFormat:@"%02x ", raw[j]];
+                L(@"  item%d @%p : %@", k, (void*)(c0 + (uintptr_t)k * 0x18), hx);
+            }
+            for (int k = 0; k < 4; k++) {
+                uintptr_t o = 0;
+                if (!rd(c0 + (uintptr_t)k * 0x10, o) || !o) continue;
+                uint8_t b2[0x28] = {0};
+                if (!sr(o, b2, sizeof b2)) continue;
+                NSMutableString* hx = [NSMutableString string];
+                for (int j = 0; j < 0x28; j++) [hx appendFormat:@"%02x ", b2[j]];
+                L(@"  [stride0x10] obj%d = %p : %@", k, (void*)o, hx);
+            }
         }
-    }
-    if (!scene && ++_tries < 8) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self installWhenReady]; });
-        return;
-    }
-    [self build:scene];
-}
 
-- (UIColor*)accent { return [UIColor colorWithRed:0.20 green:0.52 blue:1.0 alpha:1]; }
-
-- (void)build:(UIWindowScene*)scene {
-    _win = scene ? [[UEPassWindow alloc] initWithWindowScene:scene]
-                 : [[UEPassWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-    _win.windowLevel = UIWindowLevelAlert + 100;
-    _win.backgroundColor = UIColor.clearColor;
-    UIViewController* root = [UIViewController new];
-    root.view.backgroundColor = UIColor.clearColor;
-    _win.rootViewController = root;
-    _win.hidden = NO;
-    CGRect B = _win.bounds;
-
-    // ---- ปุ่มลอย ----
-    _fab = [UIButton buttonWithType:UIButtonTypeCustom];
-    _fab.frame = CGRectMake(B.size.width - 66, 130, 52, 52);
-    _fab.layer.cornerRadius = 26;
-    _fab.backgroundColor = [self accent];
-    [_fab setTitle:@"UE" forState:UIControlStateNormal];
-    [_fab setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    _fab.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-    _fab.layer.shadowColor = UIColor.blackColor.CGColor; _fab.layer.shadowOpacity = 0.35;
-    _fab.layer.shadowRadius = 6; _fab.layer.shadowOffset = CGSizeMake(0, 3);
-    [_fab addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-    [_fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panFab:)]];
-
-    // ---- แผง ----
-    CGFloat pw = MIN(340, B.size.width - 24), ph = MIN(480, B.size.height * 0.62);
-    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, ph)];
-    _panel.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
-    _panel.layer.shadowColor = UIColor.blackColor.CGColor; _panel.layer.shadowOpacity = 0.45;
-    _panel.layer.shadowRadius = 16; _panel.layer.shadowOffset = CGSizeMake(0, 8);
-    UIVisualEffectView* blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
-    blur.frame = _panel.bounds; blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    blur.layer.cornerRadius = 18; blur.layer.masksToBounds = YES;
-    [_panel addSubview:blur];
-
-    UIView* hdr = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, 44)];
-    hdr.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    UILabel* title = [[UILabel alloc] initWithFrame:CGRectMake(16, 0, pw - 70, 44)];
-    title.text = @"UE5 Dumper"; title.textColor = UIColor.whiteColor;
-    title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-    [hdr addSubview:title];
-    UIView* grab = [[UIView alloc] initWithFrame:CGRectMake((pw - 36) / 2, 6, 36, 4)];
-    grab.backgroundColor = [UIColor colorWithWhite:1 alpha:0.25]; grab.layer.cornerRadius = 2;
-    grab.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-    [hdr addSubview:grab];
-    UIButton* x = [UIButton buttonWithType:UIButtonTypeSystem];
-    x.frame = CGRectMake(pw - 44, 0, 44, 44); x.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    [x setTitle:@"✕" forState:UIControlStateNormal]; [x setTitleColor:[UIColor colorWithWhite:1 alpha:0.7] forState:UIControlStateNormal];
-    [x addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-    [hdr addSubview:x];
-    [hdr addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(panPanel:)]];
-    [_panel addSubview:hdr];
-
-    _stageLbl = [UILabel new]; _stageLbl.textColor = UIColor.whiteColor;
-    _stageLbl.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold]; _stageLbl.numberOfLines = 2;
-    _bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-    _bar.progressTintColor = [UIColor colorWithRed:0.3 green:0.9 blue:0.5 alpha:1];
-    _bar.trackTintColor = [UIColor colorWithWhite:1 alpha:0.15];
-    _infoLbl = [UILabel new]; _infoLbl.textColor = [UIColor colorWithWhite:1 alpha:0.6];
-    _infoLbl.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightRegular]; _infoLbl.numberOfLines = 2;
-
-    __weak UEMenu* ws = self;
-    _runBtn = mkBtn(@"▶ เริ่มสแกน", [self accent], ^{ [ws onRun]; });
-    UIColor* gray = [UIColor colorWithWhite:1 alpha:0.14];
-    UIButton* copyB = mkBtn(@"คัดลอก log", gray, ^{ [ws onCopy]; });
-    UIButton* expB  = mkBtn(@"ส่งออกไฟล์", gray, ^{ [ws onExport]; });
-    UIButton* shB   = mkBtn(@"แชร์", gray, ^{ [ws onShare]; });
-    UIStackView* row = [[UIStackView alloc] initWithArrangedSubviews:@[copyB, expB, shB]];
-    row.axis = UILayoutConstraintAxisHorizontal; row.spacing = 8; row.distribution = UIStackViewDistributionFillEqually;
-
-    _tv = [UITextView new];
-    _tv.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35]; _tv.layer.cornerRadius = 10;
-    _tv.textColor = [UIColor colorWithRed:0.4 green:1 blue:0.55 alpha:1];
-    _tv.font = [UIFont fontWithName:@"Menlo" size:9.5];
-    _tv.editable = NO; _tv.selectable = YES;
-    [_tv setContentHuggingPriority:1 forAxis:UILayoutConstraintAxisVertical];
-    [_tv setContentCompressionResistancePriority:1 forAxis:UILayoutConstraintAxisVertical];
-    [_tv.heightAnchor constraintGreaterThanOrEqualToConstant:70].active = YES;
-
-    UIStackView* st = [[UIStackView alloc] initWithArrangedSubviews:@[_stageLbl, _bar, _infoLbl, _runBtn, row, _tv]];
-    st.axis = UILayoutConstraintAxisVertical; st.spacing = 8;
-    st.translatesAutoresizingMaskIntoConstraints = NO;
-    [_panel addSubview:st];
-    [NSLayoutConstraint activateConstraints:@[
-        [st.topAnchor constraintEqualToAnchor:_panel.topAnchor constant:44],
-        [st.leadingAnchor constraintEqualToAnchor:_panel.leadingAnchor constant:12],
-        [st.trailingAnchor constraintEqualToAnchor:_panel.trailingAnchor constant:-12],
-        [st.bottomAnchor constraintEqualToAnchor:_panel.bottomAnchor constant:-12]]];
-
-    _panel.hidden = YES; _panel.alpha = 0;
-    [root.view addSubview:_panel];
-    [root.view addSubview:_fab];
-
-    _timer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer* t) { [ws refresh]; }];
-    [self refresh];
-}
-
-// ---------- layout / gestures ----------
-- (UIEdgeInsets)safe { return _win.safeAreaInsets; }
-
-- (CGPoint)clampCenter:(CGPoint)c forView:(UIView*)v {
-    CGRect B = _win.bounds; UIEdgeInsets si = [self safe];
-    CGFloat hw = v.bounds.size.width / 2, hh = v.bounds.size.height / 2;
-    c.x = MAX(si.left + 6 + hw, MIN(c.x, B.size.width - si.right - 6 - hw));
-    c.y = MAX(si.top + 6 + hh, MIN(c.y, B.size.height - si.bottom - 6 - hh));
-    return c;
-}
-
-- (void)panFab:(UIPanGestureRecognizer*)g {
-    UIView* v = g.view; UIView* sup = _win.rootViewController.view;
-    CGPoint t = [g translationInView:sup];
-    if (g.state == UIGestureRecognizerStateChanged) {
-        v.center = CGPointMake(v.center.x + t.x, v.center.y + t.y);
-        [g setTranslation:CGPointZero inView:sup];
-    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
-        CGRect B = _win.bounds; UIEdgeInsets si = [self safe];
-        CGPoint c = v.center;
-        c.x = (c.x < B.size.width / 2) ? si.left + 6 + 26 : B.size.width - si.right - 6 - 26;
-        c = [self clampCenter:c forView:v];
-        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.75 initialSpringVelocity:0.4
-                        options:UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{ v.center = c; } completion:nil];
-    }
-}
-
-- (void)panPanel:(UIPanGestureRecognizer*)g {
-    UIView* sup = _win.rootViewController.view;
-    CGPoint t = [g translationInView:sup];
-    if (g.state == UIGestureRecognizerStateChanged) {
-        _panel.center = CGPointMake(_panel.center.x + t.x, _panel.center.y + t.y);
-        [g setTranslation:CGPointZero inView:sup];
-    } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
-        CGPoint c = [self clampCenter:_panel.center forView:_panel];
-        UIView* p = _panel;
-        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3
-                        options:UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{ p.center = c; } completion:nil];
-    }
-}
-
-- (void)placePanelNearFab {
-    CGRect B = _win.bounds; UIEdgeInsets si = [self safe];
-    CGSize s = _panel.bounds.size;
-    CGFloat x = _fab.center.x - s.width / 2;
-    x = MAX(si.left + 8, MIN(x, B.size.width - s.width - 8 - si.right));
-    CGFloat y = CGRectGetMaxY(_fab.frame) + 10;
-    if (y + s.height > B.size.height - si.bottom - 8) y = _fab.frame.origin.y - s.height - 10;
-    y = MAX(si.top + 8, MIN(y, B.size.height - s.height - si.bottom - 8));
-    _panel.transform = CGAffineTransformIdentity;
-    _panel.frame = CGRectMake(x, y, s.width, s.height);
-}
-
-- (void)toggle {
-    UIView* p = _panel;
-    if (!_open) {
-        [self placePanelNearFab];
-        p.hidden = NO; p.alpha = 0; p.transform = CGAffineTransformMakeScale(0.88, 0.88);
-        [UIView animateWithDuration:0.4 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.6
-                        options:UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{ p.alpha = 1; p.transform = CGAffineTransformIdentity; } completion:nil];
-    } else {
-        [UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn
-                     animations:^{ p.alpha = 0; p.transform = CGAffineTransformMakeScale(0.92, 0.92); }
-                     completion:^(BOOL f) { p.hidden = YES; p.transform = CGAffineTransformIdentity; }];
-    }
-    _open = !_open;
-}
-
-// ---------- actions ----------
-- (UIViewController*)topVC {
-    UIViewController* t = _win.rootViewController;
-    while (t.presentedViewController) t = t.presentedViewController;
-    return t;
-}
-- (void)say:(NSString*)s { _toast = s; _toastUntil = CFAbsoluteTimeGetCurrent() + 3; [self refresh]; }
-
-- (void)onRun {
-    if (g_running) { g_cancel = true; L(@"-- กดหยุด --"); return; }
-    g_running = true; g_finished = false; g_cancel = false;
-    g_runT0 = CFAbsoluteTimeGetCurrent();
-    stageBegin(@"เริ่ม...");
-    [self refresh];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        runDump();
-        dispatch_async(dispatch_get_main_queue(), ^{
-            g_runDur = CFAbsoluteTimeGetCurrent() - g_runT0;
-            g_finished = !g_cancel;
-            g_running = false;
-            [self refresh];
-        });
-    });
-}
-
-- (void)onCopy {
-    NSString* all = logSnapshot();
-    UIPasteboard.generalPasteboard.string = all;
-    [self say:[NSString stringWithFormat:@"คัดลอกแล้ว %lu ตัวอักษร ✓", (unsigned long)all.length]];
-}
-
-- (void)onExport {
-    NSArray<NSURL*>* urls = outputFiles();
-    if (!urls.count) { [self say:@"ยังไม่มีไฟล์ — กดเริ่มสแกนก่อน"]; return; }
-    UIDocumentPickerViewController* pk = [[UIDocumentPickerViewController alloc] initForExportingURLs:urls asCopy:YES];
-    [[self topVC] presentViewController:pk animated:YES completion:nil];
-}
-
-- (void)onShare {
-    NSArray<NSURL*>* urls = outputFiles();
-    if (!urls.count) { [self say:@"ยังไม่มีไฟล์ — กดเริ่มสแกนก่อน"]; return; }
-    UIActivityViewController* av = [[UIActivityViewController alloc] initWithActivityItems:urls applicationActivities:nil];
-    av.popoverPresentationController.sourceView = _panel;
-    av.popoverPresentationController.sourceRect = _panel.bounds;
-    [[self topVC] presentViewController:av animated:YES completion:nil];
-}
-
-// ---------- refresh ----------
-- (void)refresh {
-    NSString* stage; double frac, t0;
-    @synchronized([NSNull null]) { stage = g_stage; frac = g_frac; t0 = g_stageT0; }
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    bool running = g_running, done = g_finished;
-    if (running) {
-        double el = t0 > 0 ? now - t0 : 0;
-        NSString* eta = (frac > 0.02) ? fmtT(el / frac - el) : @"กำลังคำนวณ...";
-        _stageLbl.text = [NSString stringWithFormat:@"%@  (%d%%)", stage, (int)(frac * 100)];
-        _bar.progress = (float)frac;
-        _infoLbl.text = [NSString stringWithFormat:@"ผ่านไป %@  ·  เหลือประมาณ %@ (ขั้นนี้)", fmtT(now - g_runT0), eta];
-        [_runBtn setTitle:@"■ หยุด" forState:UIControlStateNormal];
-        _runBtn.backgroundColor = [UIColor colorWithRed:0.85 green:0.3 blue:0.25 alpha:1];
-        [_fab setTitle:[NSString stringWithFormat:@"%d%%", (int)(frac * 100)] forState:UIControlStateNormal];
-        _fab.backgroundColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.15 alpha:1];
-    } else {
-        _stageLbl.text = done ? @"เสร็จแล้ว ✓" : @"พร้อมสแกน";
-        _bar.progress = done ? 1 : 0;
-        _infoLbl.text = done ? [NSString stringWithFormat:@"ใช้เวลาทั้งหมด %@  ·  กด “ส่งออกไฟล์” เพื่อบันทึกลง Files", fmtT(g_runDur)]
-                             : @"เข้าเกมจนถึงหน้าเล่นจริงก่อน แล้วกด เริ่มสแกน";
-        [_runBtn setTitle:@"▶ เริ่มสแกน" forState:UIControlStateNormal];
-        _runBtn.backgroundColor = [self accent];
-        [_fab setTitle:@"UE" forState:UIControlStateNormal];
-        _fab.backgroundColor = done ? [UIColor colorWithRed:0.2 green:0.7 blue:0.4 alpha:1] : [self accent];
-    }
-    if (_toast && now < _toastUntil) _infoLbl.text = _toast;
-    if (_open) {
-        NSString* all = logSnapshot();
-        if (all.length != _lastLen) {
-            _lastLen = all.length;
-            NSString* tail = all.length > 12000 ? [all substringFromIndex:all.length - 12000] : all;
-            _tv.text = tail;
-            if (running) [_tv scrollRangeToVisible:NSMakeRange(tail.length, 0)];
+        // 枚举对象
+        std::unordered_map<uintptr_t, int> hist;
+        std::unordered_map<uintptr_t, uintptr_t> sample;
+        int n = 0;
+        // 自动判定 stride: 哪个能让 item 的第一个 qword 落在 image 范围内
+        uint64_t stride = 0x18;
+        {
+            uintptr_t c0t = 0;
+            if (rd(bObjs, c0t) && c0t) {
+                const struct mach_header_64* m0 = (const struct mach_header_64*)_dyld_get_image_header(0);
+                intptr_t sl2 = _dyld_get_image_vmaddr_slide(0);
+                uintptr_t lo = (uintptr_t)(m0->flags ? 0 : 0), hi = 0;
+                lo = (uintptr_t)(0x100000000ULL + (uintptr_t)sl2);
+                hi = lo + 0x20000000ULL;   // 宽松: image 最多 512MB
+                int g18 = 0, g10 = 0;
+                for (int k = 0; k < 8; k++) {
+                    uintptr_t a = 0, b2 = 0;
+                    if (rd(c0t + (uintptr_t)k * 0x18, a) && a && a >= lo && a < hi) g18++;
+                    if (rd(c0t + (uintptr_t)k * 0x10, b2) && b2 && b2 >= lo && b2 < hi) g10++;
+                }
+                if (g18 < g10) stride = 0x10;
+                L(@"stride 判定: g18=%d g10=%d -> 用 0x%llx", g18, g10, (unsigned long long)stride);
+            }
         }
+        L(@"---- OBJECTS ----");
+        for (uint32_t i = 0; i < bNm; i++) {
+            uint32_t ci = i >> 16, ii = i & 0xFFFF;
+            if ((int32_t)ci >= (int32_t)bNc) break;
+            uintptr_t chunkEnc = 0;
+            if (!rd(bObjs + (uintptr_t)ci * 8, chunkEnc) || !chunkEnc) continue;
+            uintptr_t chunk = chunkEnc ^ (uintptr_t)g_ptrKey;
+            if (!isHeap(chunk)) chunk = chunkEnc;              // 万一没加密
+            uintptr_t oEnc = 0;
+            if (!rd(chunk + (uintptr_t)ii * stride, oEnc) || !oEnc) continue;
+            uintptr_t o = oEnc ^ (uintptr_t)g_ptrKey;
+            if (!isHeap(o)) o = oEnc;                          // 万一没加密
+            if (!isHeap(o)) continue;
+            uint8_t b[0x28];
+            if (!sr(o, b, sizeof b)) continue;
+            uintptr_t cls = *(uintptr_t*)(b + 0x10);
+            uint32_t  ni  = *(uint32_t*)(b + 0x18);
+            uintptr_t out = *(uintptr_t*)(b + 0x20);
+            n++;
+            hist[cls]++;
+            if (!sample.count(cls)) sample[cls] = o;
+            if (n <= 2000)
+                L(@"[%06u] %p  cls=%p  ni=0x%x  outer=%p", i, (void*)o, (void*)cls, ni, (void*)out);
+        }
+        L(@"objects = %d, classes = %zu", n, (size_t)hist.size());
+
+        std::vector<std::pair<uintptr_t,int>> v(hist.begin(), hist.end());
+        std::sort(v.begin(), v.end(), [](auto& a, auto& b){ return a.second > b.second; });
+        L(@"---- CLASS HISTOGRAM ----");
+        for (size_t i = 0; i < v.size() && i < 120; i++)
+            L(@"  cls=%p  count=%d  sample=%p", (void*)v[i].first, v[i].second, (void*)sample[v[i].first]);
+        L(@"=== DONE ===");
     }
 }
-@end
 
-// =====================================================================
-//  ENTRY
-// =====================================================================
+static UIWindow* keyWin(void) {
+    for (UIScene* sc in UIApplication.sharedApplication.connectedScenes)
+        if ([sc isKindOfClass:UIWindowScene.class])
+            for (UIWindow* w in ((UIWindowScene*)sc).windows)
+                if (w.isKeyWindow) return w;
+    return UIApplication.sharedApplication.windows.firstObject;
+}
+
+static void showPanel(NSString* text) {
+    UIWindow* w = keyWin();
+    if (!w) return;
+    UIViewController* vc = [UIViewController new];
+    vc.view.backgroundColor = [UIColor blackColor];
+    UITextView* tv = [[UITextView alloc] initWithFrame:vc.view.bounds];
+    tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    tv.backgroundColor = [UIColor blackColor];
+    tv.textColor = [UIColor colorWithRed:0.3 green:1 blue:0.4 alpha:1];
+    tv.font = [UIFont fontWithName:@"Menlo" size:9];
+    tv.editable = NO;
+    tv.text = text;
+    [vc.view addSubview:tv];
+    vc.modalPresentationStyle = UIModalPresentationFullScreen;
+    [w.rootViewController presentViewController:vc animated:YES completion:nil];
+}
+
 __attribute__((constructor))
 static void entry(void) {
     @autoreleasepool {
-        g_lock = [NSObject new];
-        g_log = [NSMutableString new];
-        g_docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        g_base = (uintptr_t)_dyld_get_image_header(0);
-        g_slide = _dyld_get_image_vmaddr_slide(0);
-        L(@"UE5 Dumper v2 loaded  ->  %@", g_docs);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ [[UEMenu shared] installWhenReady]; });
+        g_out = [NSMutableString new];
+        NSString* doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                                            NSUserDomainMask, YES).firstObject;
+        NSString* path = [doc stringByAppendingPathComponent:@"ue_dump.txt"];
+        g_fp = fopen(path.UTF8String, "w");
+        L(@"loaded -> %@", path);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            runDump();
+            if (g_fp) { fclose(g_fp); g_fp = NULL; }
+            NSString* head = [g_out length] > 30000 ? [g_out substringToIndex:30000] : g_out;
+            showPanel(head);
+        });
     }
 }
