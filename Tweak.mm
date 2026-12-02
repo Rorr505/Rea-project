@@ -1,4 +1,5 @@
 // dumper.mm — UE5 iOS Dumper v7 (chunk = k2 ^ ror(enc ^ k1, 62); item stride/offset auto-detect)
+// v9: เพิ่ม diag log โครงสร้าง name block (printable run + header)
 // v6: แก้ scoreItems (false positive -> Object* = 0x108000000 ทุกตัว), หา FNamePool ด้วยโครงสร้าง Blocks[] (ไม่พึ่ง string 'ByteProperty'),
 //     fallback สแกน heap หา UObject, log ดิบของ item / block0 ไว้ตรวจ
 // (based on v2)
@@ -632,6 +633,23 @@ static bool tryAdoptBlocks(const BHit& h) {
         NSMutableString* hx = [NSMutableString string];
         for (int j = 0; j < 0x60; j++) [hx appendFormat:@"%02x%@", buf[j], (j % 16 == 15) ? @"\n      " : @" "];
         L(@"  block0 @%p raw:\n      %@", (void*)blocks[0], hx);
+    }
+    {   // v9 diag: แสดง printable run ใน block0 พร้อม offset + byte ก่อนหน้า 17 ไบต์ เพื่อดู stride/header จริง
+        int shown = 0; size_t i = 0;
+        while (i < sizeof buf && shown < 24) {
+            size_t j = i;
+            while (j < sizeof buf && buf[j] >= 0x20 && buf[j] <= 0x7e) j++;
+            if (j - i >= 4 && i >= 1) {
+                NSMutableString* hd = [NSMutableString string];
+                for (size_t q = (i >= 17 ? i - 17 : 0); q < i; q++) [hd appendFormat:@"%02x ", buf[q]];
+                L(@"  v9 str@+0x%zx len=%zu lenbyte=0x%02x hdr=[%@] '%.*s'", i, j - i, buf[i - 1], hd, (int)MIN((size_t)40, j - i), (const char*)(buf + i));
+                shown++;
+            }
+            i = j + 1;
+        }
+        bool hasNone = memmem(buf, sizeof buf, "None", 4) != nullptr;
+        bool hasBP = memmem(buf, sizeof buf, "ByteProperty", 12) != nullptr;
+        L(@"  v9 block0 มี None=%d ByteProperty=%d", hasNone, hasBP);
     }
     int bestSc = -1, bestSh = 6, bestK = 0;
     const int shifts[2] = {6, 1};
