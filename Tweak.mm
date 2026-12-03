@@ -71,6 +71,8 @@ struct State {
     // remove ads (HadaliRemoteAds.AdNetworks)
     bool  removeAds = false;
     float menuAlpha = 1.0f;
+    float uiScale = 0.75f;      // whole-UI scale (applied when the slider is released)
+    float uiPending = 0.75f;
 };
 inline State& S() { static State s; return s; }
 inline float g_safeTop = 0.f;
@@ -1030,7 +1032,7 @@ inline void ApplyStyle() {
     s.WindowBorderSize = 1.f; s.ChildBorderSize = 1.f; s.FrameBorderSize = 0.f; s.PopupBorderSize = 1.f;
     s.WindowPadding = ImVec2(12, 10);  s.FramePadding = ImVec2(7, 5);
     s.ItemSpacing = ImVec2(10, 9);     s.ItemInnerSpacing = ImVec2(8, 6);
-    s.ScrollbarSize = 4.f;             s.GrabMinSize = 14.f;
+    s.ScrollbarSize = 12.f;             s.GrabMinSize = 14.f;
 
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text]             = ImVec4(0.93f, 0.93f, 0.97f, 1.f);
@@ -1468,6 +1470,12 @@ inline void PageSettings(float avail) {
             ImGui::Checkbox("Show Top Pill", &s.showPill);
             ImGui::Checkbox("Save Config On Exit", &s.saveOnExit);
             SliderRow("Menu Opacity", &s.menuAlpha, 0.4f, 1.f, "%.2f");
+            ImGui::PushID("uiscale");
+            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.52f);
+            ImGui::SliderFloat("##s", &s.uiPending, 0.5f, 1.3f, "%.2fx");
+            if (ImGui::IsItemDeactivatedAfterEdit()) s.uiScale = s.uiPending;
+            ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("UI Size");
+            ImGui::PopID();
             ImGui::Separator();
             ImGui::Checkbox("Remove Ads", &s.removeAds);
             ImGui::TextColored(s.removeAds && AdKill::g_status == 3 ? kStatus : kMuted, "%s", AdKill::StatusText());
@@ -1629,7 +1637,7 @@ inline void Draw() {
     const float sideW = 150.f, pad = 14.f;
     ImGui::SetCursorPos(ImVec2(pad, headerH + 14));
     ImGui::BeginChild("##side", ImVec2(sideW, ws.y - headerH - 28), false,
-                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
+                      ImGuiWindowFlags_NoBackground);
     static const char* tabs[] = {"PLAYER", "WEAPON", "ENEMIES", "ESP / RADAR", "AIM", "VIEW / 3RD PERSON",
                                  "FUN / WEIRD", "ITEMS & UNLOCK", "SETTINGS / MISC"};
     const int nTabs = 9;
@@ -2006,9 +2014,10 @@ static const char *kLogoB64 =
 - (void)drawInMTKView:(MTKView *)view {
     ImGuiIO &io = ImGui::GetIO();
     CGFloat sc = view.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
-    io.DisplaySize = ImVec2(view.bounds.size.width, view.bounds.size.height);
-    io.DisplayFramebufferScale = ImVec2(sc, sc);
-    ArssMenu::g_safeTop = (float)view.safeAreaInsets.top;
+    float u = ArssMenu::S().uiScale; if (u < 0.4f) u = 0.4f;
+    io.DisplaySize = ImVec2(view.bounds.size.width / u, view.bounds.size.height / u);
+    io.DisplayFramebufferScale = ImVec2(sc * u, sc * u);
+    ArssMenu::g_safeTop = (float)view.safeAreaInsets.top / u;
 
     // menu open: 60fps, only pill showing: 30fps (saves battery)
     NSInteger want = (ArssMenu::S().open || ArssMenu::Game::NeedFast()) ? 60 : 30;
@@ -2036,7 +2045,8 @@ static const char *kLogoB64 =
     if (!t) return;
     CGPoint p = [t locationInView:self];
     ImGuiIO &io = ImGui::GetIO();
-    io.AddMousePosEvent((float)p.x, (float)p.y);
+    float u = ArssMenu::S().uiScale; if (u < 0.4f) u = 0.4f;
+    io.AddMousePosEvent((float)p.x / u, (float)p.y / u);
     if (phase == 1) io.AddMouseButtonEvent(0, true);
     if (phase == 2) {
         io.AddMouseButtonEvent(0, false);
@@ -2053,7 +2063,8 @@ static const char *kLogoB64 =
 @end
 @implementation ArssWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (!ArssMenu::HitTest((float)point.x, (float)point.y)) return nil;
+    float u = ArssMenu::S().uiScale; if (u < 0.4f) u = 0.4f;
+    if (!ArssMenu::HitTest((float)point.x / u, (float)point.y / u)) return nil;
     return [super hitTest:point withEvent:event];
 }
 @end
