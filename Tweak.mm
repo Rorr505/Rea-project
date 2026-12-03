@@ -1,7 +1,8 @@
 // ============================================================
 //  Tweak.mm  -  ONE-FILE ImGui (Metal) menu for iOS dylib
 //  - Rounded purple UI (RADAR / TRIGGER & BHOP / HUD / SETTINGS)
-//  - Top-center pill: [avatar] â¢ A â¢ B  + tap to open/close menu
+//  - Top-center pill: [avatar] . A . B  + tap to open/close menu
+//  - UI scaled to 70%, smooth animations, touch-drag scrolling
 //  UI only. Set the counter from your own code:
 //      ArssMenu::S().countA = 16;  ArssMenu::S().countB = 0;
 // ============================================================
@@ -13,20 +14,15 @@
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <dlfcn.h>
-#include <time.h>
-#include <string>
-#include <vector>
-#include <map>
-#include <unordered_map>
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_metal.h"
 
 namespace ArssMenu {
+
+// ---- global UI scale (70%) ----
+static constexpr float kS = 0.70f;
+inline float U(float x) { return x * kS; }
 
 static const ImVec4 kAccent  = ImVec4(0.486f, 0.302f, 1.000f, 1.0f);
 static const ImVec4 kAccent2 = ImVec4(0.250f, 0.620f, 0.950f, 1.0f);
@@ -68,961 +64,98 @@ struct State {
     float hudScale = 1.0f;
     // settings
     bool  saveOnExit = true;
-    // remove ads (HadaliRemoteAds.AdNetworks)
-    bool  removeAds = false;
     float menuAlpha = 1.0f;
-    float uiScale = 0.75f;      // whole-UI scale (applied when the slider is released)
-    float uiPending = 0.75f;
 };
 inline State& S() { static State s; return s; }
 inline float g_safeTop = 0.f;
 inline ImTextureID g_logo = (ImTextureID)0;   // KZ logo (loaded in ArssView init)
+inline bool g_fast = true;                    // true while anything animates (60fps)
 
+// ---------------- animation helpers ----------------
+inline float EaseOut(float t) { t = ImClamp(t, 0.f, 1.f); float u = 1.f - t; return 1.f - u * u * u; }
+inline float EaseBack(float t) {
+    t = ImClamp(t, 0.f, 1.f);
+    const float c1 = 1.1f, c3 = c1 + 1.f;
+    float x = t - 1.f;
+    return 1.f + c3 * x * x * x + c1 * x * x;
+}
+// raw color with the current style alpha applied (for custom draw-list drawing)
+inline ImU32 Al(ImU32 c) {
+    float a = ImGui::GetStyle().Alpha;
+    ImU32 aa = (ImU32)((float)((c >> 24) & 0xFF) * a);
+    return (c & 0x00FFFFFFu) | (aa << 24);
+}
+// smooth value that chases `target` (stored per widget id)
+inline float Anim(ImGuiID id, float target, float speed) {
+    ImGuiStorage* st = ImGui::GetStateStorage();
+    float cur = st->GetFloat(id, target);
+    float dt = ImGui::GetIO().DeltaTime;
+    cur += (target - cur) * (1.f - expf(-speed * dt));
+    st->SetFloat(id, cur);
+    return cur;
+}
 
-// ---------------- Remove Ads (IL2CPP, no hooking lib needed) ----------------
-// Game: HadaliRemoteAds.AdNetworks (Singleton<AdNetworks>) -- from 12_full_scan.json
-//   0x40  removeAdsPurchased   0x11C showAllAds   0x128 showAppOpenAds
-//   0x138 showBannerSimpleAds  0x148 showBannerRectAds   RemoveAdPurchased() RVA 0x1E9C8B8
-// Field offsets are resolved by NAME through the il2cpp API; the dump values are fallbacks.
-namespace AdKill {
-typedef void*  (*fn_domain_get)(void);
-typedef void** (*fn_domain_get_assemblies)(void*, size_t*);
-typedef void*  (*fn_assembly_get_image)(void*);
-typedef void*  (*fn_class_from_name)(void*, const char*, const char*);
-typedef void*  (*fn_class_get_parent)(void*);
-typedef void*  (*fn_class_get_field)(void*, const char*);
-typedef size_t (*fn_field_get_offset)(void*);
-typedef void   (*fn_field_static_get_value)(void*, void*);
-typedef void*  (*fn_class_get_method)(void*, const char*, int);
-typedef uint32_t (*fn_method_param_count)(void*);
-typedef void*  (*fn_runtime_invoke)(void*, void*, void**, void**);
-
-struct Api {
-    fn_domain_get domain_get; fn_domain_get_assemblies get_asms; fn_assembly_get_image asm_image;
-    fn_class_from_name cls_from_name; fn_class_get_parent cls_parent; fn_class_get_field cls_field;
-    fn_field_get_offset fld_off; fn_field_static_get_value fld_static; fn_class_get_method cls_method;
-    fn_method_param_count m_params; fn_runtime_invoke invoke;
-    void* klass = nullptr; void* instField = nullptr; void* removeMethod = nullptr;
-    size_t oPurchased = 0x40, oAll = 0x11C, oOpen = 0x128, oBanS = 0x138, oBanR = 0x148;
-    bool ready = false; bool tried = false;
+// ---------------- touch scrolling (drag anywhere, inertia) ----------------
+struct ScrollState {
+    float vel = 0.f, scrollAtClick = 0.f, bar = 0.f;
+    bool  armed = false, dragging = false;
 };
-inline Api& A() { static Api a; return a; }
-inline int g_status = 0;        // 0 = off/idle, 1 = il2cpp not found, 2 = waiting for game, 3 = active
-inline bool g_invoked = false;
-inline double g_next = 0.0;
+inline ScrollState g_scrSide, g_scrContent;
+inline bool g_scrolling = false;        // a touch-scroll gesture is in progress
+inline bool g_sliderLock = false;       // a slider is being dragged horizontally
+inline bool g_sliderLockPrev = false;
+static constexpr float kDragThr = 6.f;  // points before a touch becomes a gesture
 
-inline size_t Off(Api& a, const char* name, size_t fallback) {
-    void* f = a.cls_field(a.klass, name);
-    return f ? a.fld_off(f) : fallback;
-}
-
-inline bool Resolve() {
-    Api& a = A();
-    if (a.ready) return true;
-    if (a.tried) return false;
-    a.tried = true;
-#define L(n) (void*)dlsym(RTLD_DEFAULT, n)
-    a.domain_get = (fn_domain_get)L("il2cpp_domain_get");
-    a.get_asms   = (fn_domain_get_assemblies)L("il2cpp_domain_get_assemblies");
-    a.asm_image  = (fn_assembly_get_image)L("il2cpp_assembly_get_image");
-    a.cls_from_name = (fn_class_from_name)L("il2cpp_class_from_name");
-    a.cls_parent = (fn_class_get_parent)L("il2cpp_class_get_parent");
-    a.cls_field  = (fn_class_get_field)L("il2cpp_class_get_field_from_name");
-    a.fld_off    = (fn_field_get_offset)L("il2cpp_field_get_offset");
-    a.fld_static = (fn_field_static_get_value)L("il2cpp_field_static_get_value");
-    a.cls_method = (fn_class_get_method)L("il2cpp_class_get_method_from_name");
-    a.m_params   = (fn_method_param_count)L("il2cpp_method_get_param_count");
-    a.invoke     = (fn_runtime_invoke)L("il2cpp_runtime_invoke");
-#undef L
-    if (!a.domain_get || !a.get_asms || !a.asm_image || !a.cls_from_name || !a.cls_parent ||
-        !a.cls_field || !a.fld_off || !a.fld_static) return false;
-
-    void* dom = a.domain_get();
-    if (!dom) { a.tried = false; return false; }
-    size_t n = 0;
-    void** asms = a.get_asms(dom, &n);
-    for (size_t i = 0; asms && i < n && !a.klass; i++) {
-        void* img = a.asm_image(asms[i]);
-        if (img) a.klass = a.cls_from_name(img, "HadaliRemoteAds", "AdNetworks");
-    }
-    if (!a.klass) { a.tried = false; return false; }      // game not loaded yet -> retry later
-
-    void* parent = a.cls_parent(a.klass);                 // Singleton<AdNetworks>
-    a.instField = parent ? a.cls_field(parent, "instance") : nullptr;
-    if (!a.instField) return false;
-
-    a.oPurchased = Off(a, "removeAdsPurchased", a.oPurchased);
-    a.oAll  = Off(a, "showAllAds", a.oAll);
-    a.oOpen = Off(a, "showAppOpenAds", a.oOpen);
-    a.oBanS = Off(a, "showBannerSimpleAds", a.oBanS);
-    a.oBanR = Off(a, "showBannerRectAds", a.oBanR);
-    if (a.cls_method) a.removeMethod = a.cls_method(a.klass, "RemoveAdPurchased", -1);
-    a.ready = true;
-    return true;
-}
-
-// call every frame from Draw(); does real work ~2x per second
-inline void Tick(bool enabled) {
-    if (!enabled) { g_status = 0; g_invoked = false; return; }
-    double now = ImGui::GetTime();
-    if (now < g_next) return;
-    g_next = now + 0.5;
-
-    if (!Resolve()) { g_status = A().tried ? 2 : 1; return; }
-    Api& a = A();
-    void* inst = nullptr;
-    a.fld_static(a.instField, &inst);
-    if (!inst) { g_status = 2; return; }
-
-    uint8_t* p = (uint8_t*)inst;
-    // the game's own "ads removed" state + switch every ad type off (remote config may flip them back, so we re-apply)
-    p[a.oPurchased] = 1;
-    p[a.oAll]  = 0;
-    p[a.oOpen] = 0;
-    p[a.oBanS] = 0;
-    p[a.oBanR] = 0;
-
-    // once: run the game's own RemoveAdPurchased() so banners already on screen get cleaned up
-    if (!g_invoked) {
-        g_invoked = true;
-        if (a.removeMethod && a.invoke && a.m_params && a.m_params(a.removeMethod) == 0) {
-            void* exc = nullptr;
-            a.invoke(a.removeMethod, inst, nullptr, &exc);
-        }
-    }
-    g_status = 3;
-}
-inline const char* StatusText() {
-    switch (g_status) {
-        case 1: return "il2cpp API not found";
-        case 2: return "Waiting for game...";
-        case 3: return "Active - ads disabled";
-        default: return "Off";
-    }
-}
-} // namespace AdKill
-
-// ---------------- Game toolkit (IL2CPP, no hooking lib) ----------------
-// Offline Unity FPS ("FPS Constructor" style): FPSPlayer / WeaponBehavior / AI / spawner ...
-// Offsets come from 12_full_scan.json (OffsetDumper) but are re-resolved by NAME at runtime;
-// the dump values are only fallbacks. Values we change are restored when a toggle is switched off.
-namespace Game {
-typedef void*    (*fn_domain_get)(void);
-typedef void**   (*fn_get_asms)(void*, size_t*);
-typedef void*    (*fn_asm_image)(void*);
-typedef void*    (*fn_cls_from_name)(void*, const char*, const char*);
-typedef void*    (*fn_cls_field)(void*, const char*);
-typedef size_t   (*fn_fld_off)(void*);
-typedef void     (*fn_fld_static)(void*, void*);
-typedef void*    (*fn_cls_method)(void*, const char*, int);
-typedef uint32_t (*fn_m_params)(void*);
-typedef void*    (*fn_invoke)(void*, void*, void**, void**);
-typedef void*    (*fn_resolve_icall)(const char*);
-struct V3 { float x, y, z; };
-
-enum Toggle {
-    T_GOD, T_INFHP, T_REGEN, T_HPBOOST, T_SPEED, T_JUMP, T_STAMINA, T_NOFALL, T_MOVES,
-    T_AMMO, T_NORECOIL, T_NOSPREAD, T_NOSWAY, T_RAPID, T_AUTO, T_DMG, T_FASTRELOAD, T_RANGE, T_SILENT,
-    T_E_ONEHIT, T_E_PACIFY, T_E_SLOW, T_E_SCALE,
-    T_SPIN, T_WOBBLE, T_GAMESPEED, T_GRAV,
-    T_PACKS, T_PILL,
-    T_ESP, T_RADAR, T_AIM, T_SILENT_AIM, T_AURA, T_TP, T_FOV, T_COUNT
-};
-enum Action { A_HEAL, A_KILLALL, A_WIN, A_UNLOCK, A_FREEPRICE, A_COINS, A_COUNT };
-
-struct Cfg {
-    bool  t[T_COUNT] = {};
-    bool  act[A_COUNT] = {};
-    float maxHp = 500.f, regenRate = 25.f;
-    float speedMul = 2.f, jumpMul = 2.f;
-    float rapidMul = 3.f, dmgMul = 5.f;
-    float enemySpeed = 0.3f, enemyScale = 0.4f;
-    float spinDps = 720.f;  bool spinReverse = false;
-    float wobbleAmp = 12.f, wobbleFreq = 0.8f;
-    float gameSpeed = 1.f,  gravY = -9.81f;
-    // ESP / radar
-    bool  espBox = true, espLine = false, espHp = true, espDist = true, espName = true, espItems = false;
-    float espMaxDist = 150.f;
-    float espCol[3]  = {1.00f, 0.25f, 0.30f};
-    float itemCol[3] = {0.30f, 0.95f, 0.55f};
-    float aimCol[3]  = {0.55f, 0.40f, 1.00f};
-    float radarSize = 120.f, radarRange = 40.f;
-    // aimbot / silent aim / aura
-    int   aimMode = 0, aimBone = 0;               // mode: 0 always, 1 while firing, 2 while aiming (ADS)
-    float aimFov = 14.f, aimSmooth = 8.f, aimMaxDist = 120.f, aimYOff = 0.f;
-    bool  aimDraw = true, aimLine = true, invertPitch = false;
-    float silentFov = 25.f, silentChance = 100.f;
-    float auraRadius = 8.f, auraDps = 200.f;
-    // camera
-    float tpDist = 4.f, tpSide = 0.f, tpHeight = 0.f;
-    float fovVal = 90.f;
-};
-inline Cfg& C() { static Cfg c; return c; }
-inline bool NeedFast() { auto& t = C().t; return t[T_ESP] || t[T_RADAR] || t[T_AIM] || t[T_SILENT_AIM] || t[T_AURA]; }
-inline int g_status = 0;   // 0 idle, 1 il2cpp api missing, 2 waiting for game, 3 ready/no player, 4 ready/player
-
-//  X(member, namespace, class, field, fallbackOffset)
-#define GAME_OFFSETS(X) \
- X(ui_player,  "", "GamePlayUIControllerModified", "_FPSPlayer",          0x88)  \
- X(pl_hp,      "", "FPSPlayer", "hitPoints",                0xD8)  \
- X(pl_maxhp,   "", "FPSPlayer", "maximumHitPoints",         0xDC)  \
- X(pl_inv,     "", "FPSPlayer", "invulnerable",             0x13C) \
- X(pl_regen,   "", "FPSPlayer", "regenerateHealth",         0x13D) \
- X(pl_maxreg,  "", "FPSPlayer", "maxRegenHealth",           0x140) \
- X(pl_regdel,  "", "FPSPlayer", "healthRegenDelay",         0x144) \
- X(pl_regrate, "", "FPSPlayer", "healthRegenRate",          0x148) \
- X(pl_walker,  "", "FPSPlayer", "FPSWalkerComponent",       0x38)  \
- X(pl_weapons, "", "FPSPlayer", "PlayerWeaponsComponent",   0x40)  \
- X(pl_look,    "", "FPSPlayer", "MouseLookComponent",       0x58)  \
- X(wk_walk,    "", "FPSRigidBodyWalker", "walkSpeed",           0xD4)  \
- X(wk_sprint,  "", "FPSRigidBodyWalker", "sprintSpeed",         0xD8)  \
- X(wk_jump,    "", "FPSRigidBodyWalker", "jumpSpeed",           0xE0)  \
- X(wk_asprint, "", "FPSRigidBodyWalker", "allowSprinting",      0x124) \
- X(wk_limspr,  "", "FPSRigidBodyWalker", "limitedSprint",       0x130) \
- X(wk_prone,   "", "FPSRigidBodyWalker", "allowProne",          0x149) \
- X(wk_ajump,   "", "FPSRigidBodyWalker", "allowJumping",        0x14A) \
- X(wk_crouch,  "", "FPSRigidBodyWalker", "allowCrouch",         0x14B) \
- X(wk_lean,    "", "FPSRigidBodyWalker", "allowLeaning",        0x14C) \
- X(wk_stamdep, "", "FPSRigidBodyWalker", "staminaDepleted",     0x145) \
- X(wk_fall,    "", "FPSRigidBodyWalker", "fallDamageMultiplier",0x288) \
- X(ml_miny,    "", "SmoothMouseLook", "minimumY",   0x48) \
- X(ml_maxy,    "", "SmoothMouseLook", "maximumY",   0x4C) \
- X(ml_rx,      "", "SmoothMouseLook", "rotationX",  0x50) \
- X(ml_ry,      "", "SmoothMouseLook", "rotationY",  0x54) \
- X(ml_recx,    "", "SmoothMouseLook", "recoilX",    0xA0) \
- X(ml_recy,    "", "SmoothMouseLook", "recoilY",    0xA4) \
- X(pw_beh,     "", "PlayerWeapons", "weaponBehaviors",                 0xA0) \
- X(pw_cur,     "", "PlayerWeapons", "CurrentWeaponBehaviorComponent",  0x48) \
- X(wb_ammo,    "", "WeaponBehavior", "ammo",                0x150) \
- X(wb_left,    "", "WeaponBehavior", "bulletsLeft",         0x154) \
- X(wb_clip,    "", "WeaponBehavior", "bulletsPerClip",      0x158) \
- X(wb_max,     "", "WeaponBehavior", "maxAmmo",             0x160) \
- X(wb_dmg,     "", "WeaponBehavior", "damage",              0x164) \
- X(wb_dmgamt,  "", "WeaponBehavior", "damageAmt",           0x168) \
- X(wb_range,   "", "WeaponBehavior", "range",               0x170) \
- X(wb_rangeamt,"", "WeaponBehavior", "rangeAmt",            0x174) \
- X(wb_rate,    "", "WeaponBehavior", "fireRate",            0x178) \
- X(wb_semi,    "", "WeaponBehavior", "semiAuto",            0x206) \
- X(wb_burst,   "", "WeaponBehavior", "burstFire",           0x208) \
- X(wb_silent,  "", "WeaponBehavior", "silentShots",         0x219) \
- X(wb_swz,     "", "WeaponBehavior", "swayAmountUnzoomed",  0x358) \
- X(wb_swzm,    "", "WeaponBehavior", "swayAmountZoomed",    0x35C) \
- X(wb_swi,     "", "WeaponBehavior", "idleSwayAmt",         0x360) \
- X(wb_swiz,    "", "WeaponBehavior", "zoomIdleSwayAmt",     0x368) \
- X(wb_reload,  "", "WeaponBehavior", "reloadTime",          0x3E4) \
- X(wb_spread,  "", "WeaponBehavior", "shotSpread",          0x5C8) \
- X(wb_spramt,  "", "WeaponBehavior", "shotSpreadAmt",       0x5CC) \
- X(wb_ku,      "", "WeaponBehavior", "kickUp",              0x5E0) \
- X(wb_ks,      "", "WeaponBehavior", "kickSide",            0x5E4) \
- X(wb_kr,      "", "WeaponBehavior", "kickRoll",            0x5E8) \
- X(wb_kuamt,   "", "WeaponBehavior", "kickUpAmt",           0x5F0) \
- X(wb_ksamt,   "", "WeaponBehavior", "kickSideAmt",         0x5F4) \
- X(wb_kramt,   "", "WeaponBehavior", "kickRollAmt",         0x5F8) \
- X(wb_kbu,     "", "WeaponBehavior", "kickBackAmtUnzoom",   0x5FC) \
- X(wb_kbz,     "", "WeaponBehavior", "kickBackAmtZoom",     0x600) \
- X(ds_score,   "", "Data_Store", "score",             0x20) \
- X(ds_total,   "", "Data_Store", "totalScore",        0x24) \
- X(ds_packs,   "", "Data_Store", "TotalHealthPackets",0x2C) \
- X(ds_gren,    "", "Data_Store", "TotalGernade",      0x30) \
- X(ds_spins,   "", "Data_Store", "TotalSpinTurns",    0x34) \
- X(ec_total,   "", "EnemyCounter", "TotalEnemies",    0x20) \
- X(ec_left,    "", "EnemyCounter", "EnemiesLeft",     0x30) \
- X(ws_all,     "", "Weapopons_Statics", "AllWeapons",      0x20) \
- X(ws_unl,     "", "Weapopons_Statics", "unlockedweapons", 0x34) \
- X(wp_price,   "", "Weapon", "price",  0x10) \
- X(wp_locked,  "", "Weapon", "Locked", 0x14) \
- X(sp_active,  "", "spawner", "activeSpawnedEnemies", 0x128) \
- X(ai_cd,      "", "AI", "CharacterDamageComponent", 0x80)  \
- X(ai_run,     "", "AI", "runSpeed",        0xEC)  \
- X(ai_walk,    "", "AI", "walkSpeed",       0xF0)  \
- X(ai_shoot,   "", "AI", "shootRange",      0x24C) \
- X(ai_attack,  "", "AI", "attackRange",     0x250) \
- X(ai_listen,  "", "AI", "listenRange",     0x254) \
- X(ai_attamt,  "", "AI", "attackRangeAmt",  0x260) \
- X(cd_hp,      "", "CharacterDamage", "hitPoints",   0x4C) \
- X(cd_tr,      "", "CharacterDamage", "myTransform", 0xE0) \
- X(ai_tr,      "", "AI", "myTransform",     0x120) \
- X(ai_eye,     "", "AI", "eyeHeight",       0x274) \
- X(cd_inithp,  "", "CharacterDamage", "initialHitPoints", 0x50) \
- X(wb_lastfire,"", "WeaponBehavior", "lastFireTime",      0x710) \
- X(wb_proj,    "", "WeaponBehavior", "projectileCount",   0x17C) \
- X(wb_shoot,   "", "WeaponBehavior", "shooting",          0x3CD) \
- X(pl_camctl,  "", "FPSPlayer", "CameraControlComponent", 0x70)  \
- X(pl_zoomed,  "", "FPSPlayer", "zoomed",                 0x1B8) \
- X(cc_allowtp, "", "CameraControl", "allowThirdPerson",   0x104) \
- X(cc_tpact,   "", "CameraControl", "thirdPersonActive",  0x106) \
- X(cc_offset,  "", "CameraControl", "offset",             0x174) \
- X(cc_minzoom, "", "CameraControl", "minZoom",            0x184) \
- X(cc_maxzoom, "", "CameraControl", "maxZoom",            0x188) \
- X(cc_zoomdist,"", "CameraControl", "zoomDistance",       0x1A8) \
- X(cc_pc,      "", "CameraControl", "PlayerCharacterComponent", 0xA8) \
- X(pc_vis,     "", "PlayerCharacter", "displayVisibleBody", 0xD8) \
- X(ml_tp,      "", "SmoothMouseLook", "thirdPerson",      0xAA)
-
-struct Offs {
-#define X(n, ns, cls, fld, fb) size_t n = fb;
-    GAME_OFFSETS(X)
-#undef X
-};
-
-struct Rt {
-    fn_domain_get domain_get = nullptr;  fn_get_asms get_asms = nullptr;  fn_asm_image asm_image = nullptr;
-    fn_cls_from_name cls_from_name = nullptr;  fn_cls_field cls_field = nullptr;  fn_fld_off fld_off = nullptr;
-    fn_fld_static fld_static = nullptr;  fn_cls_method cls_method = nullptr;  fn_m_params m_params = nullptr;
-    fn_invoke invoke = nullptr;  fn_resolve_icall resolve_icall = nullptr;
-    void* (*unbox)(void*) = nullptr;  void* (*cls_type)(void*) = nullptr;  void* (*type_obj)(void*) = nullptr;
-    // Unity managed methods (resolved by name; work on every Unity version)
-    void *mCamMain = nullptr, *mW2S = nullptr, *mSetFov = nullptr, *mGetFov = nullptr, *mPixW = nullptr, *mPixH = nullptr;
-    void *mGetPos = nullptr, *mFwd = nullptr, *mCompTr = nullptr, *mFindObjs = nullptr;
-    bool findSort = false;
-    std::vector<void*> images;
-    std::map<std::string, void*> klass;
-    Offs o;
-    bool ready = false, apiMissing = false;
-    void* dieM = nullptr;
-    // Unity icalls (resolved by name, several spellings for different Unity versions)
-    void (*setTimeScale)(float) = nullptr;
-    void (*setGravInj)(V3*) = nullptr;   void (*setGravVal)(V3) = nullptr;
-    void (*getGravInj)(V3*) = nullptr;   V3 (*getGravVal)(void) = nullptr;
-    void (*setScaleInj)(void*, V3*) = nullptr;  void (*setScaleVal)(void*, V3) = nullptr;
-    void (*getScaleInj)(void*, V3*) = nullptr;  V3 (*getScaleVal)(void*) = nullptr;
-};
-inline Rt& R() { static Rt r; return r; }
-
-inline double NowSec() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec + ts.tv_nsec * 1e-9; }
-inline bool Valid(const void* p) { uintptr_t u = (uintptr_t)p; return u > 0x100000000ULL && !(u & 7); }
-template <class T> inline T Rd(const void* o, size_t off) { T v; memcpy(&v, (const char*)o + off, sizeof(T)); return v; }
-template <class T> inline void Wr(void* o, size_t off, T v) { memcpy((char*)o + off, &v, sizeof(T)); }
-inline void* Ptr(const void* o, size_t off) { if (!Valid(o)) return nullptr; void* p = Rd<void*>(o, off); return Valid(p) ? p : nullptr; }
-template <class T> inline void Set(void* o, size_t off, T v) { if (Valid(o)) Wr<T>(o, off, v); }
-
-// remember the game's own value of a field before we change it, restore when the toggle goes off
-inline std::unordered_map<uintptr_t, uint32_t>& Orig() { static std::unordered_map<uintptr_t, uint32_t> m; return m; }
-template <class T> inline void Patch(void* o, size_t off, bool on, T val) {
-    if (!Valid(o)) return;
-    auto& m = Orig(); uintptr_t k = (uintptr_t)o + off; auto it = m.find(k);
-    if (on) {
-        if (it == m.end()) { uint32_t b = 0; memcpy(&b, (char*)o + off, sizeof(T)); m[k] = b; }
-        Wr<T>(o, off, val);
-    } else if (it != m.end()) {
-        T v; memcpy(&v, &it->second, sizeof(T)); Wr<T>(o, off, v); m.erase(it);
-    }
-}
-template <class T> inline void PatchMul(void* o, size_t off, bool on, float mul) {
-    if (!Valid(o)) return;
-    auto& m = Orig(); uintptr_t k = (uintptr_t)o + off; auto it = m.find(k);
-    if (on) {
-        T base;
-        if (it == m.end()) { base = Rd<T>(o, off); uint32_t b = 0; memcpy(&b, &base, sizeof(T)); m[k] = b; }
-        else memcpy(&base, &it->second, sizeof(T));
-        Wr<T>(o, off, (T)((float)base * mul));
-    } else if (it != m.end()) {
-        T v; memcpy(&v, &it->second, sizeof(T)); Wr<T>(o, off, v); m.erase(it);
-    }
-}
-
-inline void* Klass(const char* ns, const char* name) {
-    Rt& r = R(); std::string key = std::string(ns) + "." + name;
-    auto it = r.klass.find(key); if (it != r.klass.end()) return it->second;
-    void* k = nullptr;
-    for (void* img : r.images) { k = r.cls_from_name(img, ns, name); if (k) break; }
-    if (k) r.klass[key] = k;
-    return k;
-}
-inline size_t FieldOff(const char* ns, const char* cls, const char* fld, size_t fb) {
-    void* k = Klass(ns, cls); if (!k) return fb;
-    void* f = R().cls_field(k, fld);
-    return f ? R().fld_off(f) : fb;
-}
-struct SRef { const char* cls; const char* fld; void* f; };
-inline SRef s_ui  {"GamePlayUIControllerModified", "share",     nullptr};
-inline SRef s_ds  {"Data_Store",                   "Instance",  nullptr};
-inline SRef s_ec  {"EnemyCounter",                 "_instance", nullptr};
-inline SRef s_ws  {"Weapopons_Statics",            "share",     nullptr};
-inline SRef s_sp  {"spawner",                      "_instance", nullptr};
-inline void* SGet(SRef& s) {
-    Rt& r = R();
-    if (!s.f) { void* k = Klass("", s.cls); if (!k) return nullptr; s.f = r.cls_field(k, s.fld); if (!s.f) return nullptr; }
-    void* v = nullptr; r.fld_static(s.f, &v);
-    return Valid(v) ? v : nullptr;
-}
-
-inline bool Resolve(double now) {
-    Rt& r = R();
-    if (r.ready) return true;
-    if (r.apiMissing) return false;
-    static double nextTry = 0; if (now < nextTry) return false; nextTry = now + 1.0;
-#define L(n) (void*)dlsym(RTLD_DEFAULT, n)
-    r.domain_get = (fn_domain_get)L("il2cpp_domain_get");
-    r.get_asms = (fn_get_asms)L("il2cpp_domain_get_assemblies");
-    r.asm_image = (fn_asm_image)L("il2cpp_assembly_get_image");
-    r.cls_from_name = (fn_cls_from_name)L("il2cpp_class_from_name");
-    r.cls_field = (fn_cls_field)L("il2cpp_class_get_field_from_name");
-    r.fld_off = (fn_fld_off)L("il2cpp_field_get_offset");
-    r.fld_static = (fn_fld_static)L("il2cpp_field_static_get_value");
-    r.cls_method = (fn_cls_method)L("il2cpp_class_get_method_from_name");
-    r.m_params = (fn_m_params)L("il2cpp_method_get_param_count");
-    r.invoke = (fn_invoke)L("il2cpp_runtime_invoke");
-    r.resolve_icall = (fn_resolve_icall)L("il2cpp_resolve_icall");
-    r.unbox    = (void* (*)(void*))L("il2cpp_object_unbox");
-    r.cls_type = (void* (*)(void*))L("il2cpp_class_get_type");
-    r.type_obj = (void* (*)(void*))L("il2cpp_type_get_object");
-#undef L
-    if (!r.domain_get || !r.get_asms || !r.asm_image || !r.cls_from_name || !r.cls_field || !r.fld_off || !r.fld_static) {
-        r.apiMissing = true; g_status = 1; return false;
-    }
-    void* dom = r.domain_get(); if (!dom) { g_status = 2; return false; }
-    size_t n = 0; void** asms = r.get_asms(dom, &n);
-    r.images.clear();
-    for (size_t i = 0; asms && i < n; i++) { void* img = r.asm_image(asms[i]); if (img) r.images.push_back(img); }
-    r.klass.clear();
-    if (!Klass("", "FPSPlayer") || !Klass("", "WeaponBehavior")) { g_status = 2; return false; }   // game not loaded yet
-
-#define X(m, ns, cls, fld, fb) r.o.m = FieldOff(ns, cls, fld, fb);
-    GAME_OFFSETS(X)
-#undef X
-    if (r.cls_method) { void* k = Klass("", "CharacterDamage"); if (k) r.dieM = r.cls_method(k, "Die", -1); }
-    if (r.cls_method) {
-        auto M = [&](void* k, const char* n, int pc) -> void* { return k ? r.cls_method(k, n, pc) : nullptr; };
-        void* kc = Klass("UnityEngine", "Camera");
-        void* kt = Klass("UnityEngine", "Transform");
-        void* kp = Klass("UnityEngine", "Component");
-        void* ko = Klass("UnityEngine", "Object");
-        r.mCamMain = M(kc, "get_main", 0);            r.mW2S    = M(kc, "WorldToScreenPoint", 1);
-        r.mSetFov  = M(kc, "set_fieldOfView", 1);     r.mGetFov = M(kc, "get_fieldOfView", 0);
-        r.mPixW    = M(kc, "get_pixelWidth", 0);      r.mPixH   = M(kc, "get_pixelHeight", 0);
-        r.mGetPos  = M(kt, "get_position", 0);        r.mFwd    = M(kt, "get_forward", 0);
-        r.mCompTr  = M(kp, "get_transform", 0);
-        r.mFindObjs = M(ko, "FindObjectsOfType", 1);
-        if (!r.mFindObjs) { r.mFindObjs = M(ko, "FindObjectsByType", 2); r.findSort = r.mFindObjs != nullptr; }
-    }
-    if (r.resolve_icall) {
-        auto I = [&](const char* a) { return r.resolve_icall(a); };
-        r.setTimeScale = (void (*)(float))I("UnityEngine.Time::set_timeScale(System.Single)");
-        if ((r.setGravInj = (void (*)(V3*))I("UnityEngine.Physics::set_gravity_Injected(UnityEngine.Vector3&)"))) {
-            r.getGravInj = (void (*)(V3*))I("UnityEngine.Physics::get_gravity_Injected(UnityEngine.Vector3&)");
-        } else {
-            r.setGravVal = (void (*)(V3))I("UnityEngine.Physics::set_gravity(UnityEngine.Vector3)");
-            r.getGravVal = (V3 (*)(void))I("UnityEngine.Physics::get_gravity()");
-        }
-        if ((r.setScaleInj = (void (*)(void*, V3*))I("UnityEngine.Transform::set_localScale_Injected(UnityEngine.Vector3&)"))) {
-            r.getScaleInj = (void (*)(void*, V3*))I("UnityEngine.Transform::get_localScale_Injected(UnityEngine.Vector3&)");
-        } else {
-            r.setScaleVal = (void (*)(void*, V3))I("UnityEngine.Transform::set_localScale(UnityEngine.Vector3)");
-            r.getScaleVal = (V3 (*)(void*))I("UnityEngine.Transform::get_localScale()");
-        }
-    }
-    r.ready = true;
-    return true;
-}
-
-inline bool GetScale(void* tr, V3& out) {
-    Rt& r = R();
-    if (r.getScaleInj) { r.getScaleInj(tr, &out); return true; }
-    if (r.getScaleVal) { out = r.getScaleVal(tr); return true; }
-    return false;
-}
-inline void SetScale(void* tr, V3 v) {
-    Rt& r = R();
-    if (r.setScaleInj) r.setScaleInj(tr, &v); else if (r.setScaleVal) r.setScaleVal(tr, v);
-}
-inline bool CanScale() { Rt& r = R(); return (r.setScaleInj && r.getScaleInj) || (r.setScaleVal && r.getScaleVal); }
-
-// ---------------- Unity API through managed methods ----------------
-inline V3 operator-(V3 a, V3 b) { return V3{a.x - b.x, a.y - b.y, a.z - b.z}; }
-inline float Dot3(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-inline float Len3(V3 a) { return sqrtf(Dot3(a, a)); }
-inline float Clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
-inline float WrapDeg(float a) { a = fmodf(a, 360.f); if (a > 180.f) a -= 360.f; if (a < -180.f) a += 360.f; return a; }
-
-inline void* Inv(void* m, void* self, void** args) {
-    Rt& r = R(); if (!m || !r.invoke) return nullptr;
-    void* exc = nullptr; void* ret = r.invoke(m, self, args, &exc);
-    return exc ? nullptr : ret;
-}
-inline bool Unbox(void* b, void* out, size_t n) {
-    Rt& r = R(); if (!b || !r.unbox) return false;
-    void* p = r.unbox(b); if (!p) return false;
-    memcpy(out, p, n); return true;
-}
-inline void* MainCam()            { return Inv(R().mCamMain, nullptr, nullptr); }
-inline void* CompTr(void* comp)   { return Valid(comp) ? Inv(R().mCompTr, comp, nullptr) : nullptr; }
-inline bool  TrPos(void* tr, V3& o) { return Valid(tr) && Unbox(Inv(R().mGetPos, tr, nullptr), &o, sizeof(V3)); }
-inline bool  TrFwd(void* tr, V3& o) { return Valid(tr) && Unbox(Inv(R().mFwd, tr, nullptr), &o, sizeof(V3)); }
-inline bool  W2S(void* cam, V3 w, V3& o) { void* a[1] = { &w }; return Valid(cam) && Unbox(Inv(R().mW2S, cam, a), &o, sizeof(V3)); }
-inline bool  CamInt(void* m, void* cam, int& o)     { return Unbox(Inv(m, cam, nullptr), &o, sizeof(int)); }
-inline bool  CamFloat(void* m, void* cam, float& o) { return Unbox(Inv(m, cam, nullptr), &o, sizeof(float)); }
-
-// ---------------- per-frame snapshot: camera + live enemies ----------------
-struct Tgt { void* ai; void* cd; V3 pos; float hp, maxhp, h; };
-struct Frame {
-    bool ok = false; void* cam = nullptr;
-    V3 cpos{0, 0, 0}, fwd{0, 0, 1}; float fov = 60.f; int sw = 1, sh = 1;
-    Tgt t[256]; int n = 0;
-};
-inline Frame& F() { static Frame f; return f; }
-
-inline void BuildFrame(void** en, int ne, Offs& o) {
-    Frame& f = F(); Rt& r = R();
-    f.ok = false; f.n = 0;
-    if (!r.mCamMain || !r.mGetPos || !r.mFwd || !r.mCompTr || !r.invoke || !r.unbox) return;
-    void* cam = MainCam(); if (!Valid(cam)) return;
-    void* ctr = CompTr(cam); if (!ctr) return;
-    if (!TrPos(ctr, f.cpos) || !TrFwd(ctr, f.fwd)) return;
-    f.cam = cam;
-    float fv = 60.f; if (!CamFloat(r.mGetFov, cam, fv) || fv < 5.f || fv > 170.f) fv = 60.f; f.fov = fv;
-    int w = 0, h = 0;
-    if (!CamInt(r.mPixW, cam, w) || !CamInt(r.mPixH, cam, h) || w <= 0 || h <= 0) {
-        ImGuiIO& io = ImGui::GetIO();
-        w = (int)(io.DisplaySize.x * io.DisplayFramebufferScale.x); h = (int)(io.DisplaySize.y * io.DisplayFramebufferScale.y);
-        if (w <= 0 || h <= 0) return;
-    }
-    f.sw = w; f.sh = h;
-    for (int i = 0; i < ne && f.n < 256; i++) {
-        void* ai = en[i]; void* cd = Ptr(ai, o.ai_cd); if (!cd) continue;
-        float hp = Rd<float>(cd, o.cd_hp); if (!(hp > 0.f) || hp > 1e7f) continue;
-        void* tr = Ptr(ai, o.ai_tr); if (!tr) tr = Ptr(cd, o.cd_tr);
-        V3 p; if (!tr || !TrPos(tr, p)) continue;
-        Tgt& t = f.t[f.n++]; t.ai = ai; t.cd = cd; t.pos = p; t.hp = hp;
-        float mx = Rd<float>(cd, o.cd_inithp); t.maxhp = (mx >= hp && mx < 1e7f) ? mx : hp;
-        float eh = Rd<float>(ai, o.ai_eye);    t.h = (eh > 0.5f && eh < 3.f) ? eh + 0.15f : 1.8f;
-    }
-    f.ok = true;
-}
-
-inline V3 Bone(const Tgt& t, int bone, float yoff) {
-    float k = bone == 0 ? t.h - 0.12f : (bone == 1 ? t.h * 0.72f : t.h * 0.5f);
-    return V3{t.pos.x, t.pos.y + k + yoff, t.pos.z};
-}
-inline const Tgt* PickTarget(const Frame& f, float fovDeg, float maxDist, int bone, float yoff, V3* outPt) {
-    const Tgt* best = nullptr; float bestAng = fovDeg;
-    for (int i = 0; i < f.n; i++) {
-        V3 p = Bone(f.t[i], bone, yoff), d = p - f.cpos; float dist = Len3(d);
-        if (dist < 0.5f || dist > maxDist) continue;
-        float ang = acosf(Clampf(Dot3(f.fwd, d) / dist, -1.f, 1.f)) * 57.29578f;
-        if (ang < bestAng) { bestAng = ang; best = &f.t[i]; if (outPt) *outPt = p; }
-    }
-    return best;
-}
-inline void HurtTarget(void* cd, float dmg) {
-    Rt& r = R(); Offs& o = r.o;
-    float hp = Rd<float>(cd, o.cd_hp) - dmg;
-    if (hp > 0.f) { Set<float>(cd, o.cd_hp, hp); return; }
-    Set<float>(cd, o.cd_hp, 0.f);
-    if (r.dieM && r.invoke && r.m_params && r.m_params(r.dieM) == 0) { void* exc = nullptr; r.invoke(r.dieM, cd, nullptr, &exc); }
-}
-
-// ---------------- item list (health / ammo / weapon pickups), refreshed ~1x per second ----------------
-struct Item { void* obj; int kind; };
-inline std::vector<Item>& Items() { static std::vector<Item> v; return v; }
-inline void RefreshItems() {
-    Rt& r = R(); auto& v = Items(); v.clear();
-    if (!r.mFindObjs || !r.type_obj || !r.cls_type) return;
-    static const char* names[] = {"HealthPickup", "AmmoPickup", "WeaponPickup", "FoodPickup", "DrinkPickup"};
-    for (int k = 0; k < 5; k++) {
-        void* kl = Klass("", names[k]); if (!kl) continue;
-        void* tobj = r.type_obj(r.cls_type(kl)); if (!tobj) continue;
-        int sortMode = 0; void* a[2] = { tobj, &sortMode };
-        void* arr = Inv(r.mFindObjs, nullptr, a); if (!Valid(arr)) continue;
-        int n = Rd<int>(arr, 0x18); if (n < 0 || n > 128) continue;
-        for (int i = 0; i < n && v.size() < 160; i++) { void* ob = Ptr(arr, 0x20 + 8 * i); if (ob) v.push_back(Item{ob, k}); }
-    }
-}
-
-// ---------------- drawing (ImGui background draw list = under the menu, never blocks touches) ----------------
-inline ImU32 Col3(const float* c, float a = 1.f) { return ImGui::GetColorU32(ImVec4(c[0], c[1], c[2], a)); }
-inline void Label(ImDrawList* dl, ImVec2 p, ImU32 col, const char* s) {
-    ImVec2 sz = ImGui::CalcTextSize(s); float fs = ImGui::GetFontSize() * 0.82f; sz.x *= 0.82f;
-    p.x -= sz.x * 0.5f;
-    dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + 1, p.y + 1), IM_COL32(0, 0, 0, 230), s);
-    dl->AddText(ImGui::GetFont(), fs, p, col, s);
-}
-
-inline void DrawEsp(Cfg& c) {
-    Frame& f = F(); if (!f.ok) return;
-    ImGuiIO& io = ImGui::GetIO(); ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    float sx = io.DisplaySize.x / (float)f.sw, sy = io.DisplaySize.y / (float)f.sh;
-    ImU32 colE = Col3(c.espCol), colB = IM_COL32(0, 0, 0, 200);
-    for (int i = 0; i < f.n; i++) {
-        const Tgt& t = f.t[i];
-        float dist = Len3(t.pos - f.cpos); if (dist > c.espMaxDist) continue;
-        V3 a, b, top = t.pos; top.y += t.h;
-        if (!W2S(f.cam, t.pos, a) || a.z <= 0.f || !W2S(f.cam, top, b)) continue;
-        ImVec2 pa(a.x * sx, (f.sh - a.y) * sy), pb(b.x * sx, (f.sh - b.y) * sy);
-        float y0 = fminf(pa.y, pb.y), y1 = fmaxf(pa.y, pb.y), h = y1 - y0; if (h < 3.f) continue;
-        float w = h * 0.5f, x0 = pa.x - w * 0.5f, x1 = pa.x + w * 0.5f;
-        if (c.espLine) dl->AddLine(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y), ImVec2(pa.x, y1), colE, 1.2f);
-        if (c.espBox) {
-            dl->AddRect(ImVec2(x0 - 1, y0 - 1), ImVec2(x1 + 1, y1 + 1), colB, 0.f, 0, 3.f);
-            dl->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), colE, 0.f, 0, 1.5f);
-        }
-        if (c.espHp) {
-            float fr = Clampf(t.hp / t.maxhp, 0.f, 1.f);
-            ImU32 hc = IM_COL32((int)(255 * (1.f - fr)), (int)(255 * fr), 40, 255);
-            dl->AddRectFilled(ImVec2(x0 - 6, y0 - 1), ImVec2(x0 - 3, y1 + 1), IM_COL32(0, 0, 0, 180));
-            dl->AddRectFilled(ImVec2(x0 - 5, y1 - h * fr), ImVec2(x0 - 4, y1), hc);
-        }
-        char buf[48]; buf[0] = 0;
-        if (c.espName && c.espDist) snprintf(buf, sizeof(buf), "Enemy  %.0fm", dist);
-        else if (c.espName)         snprintf(buf, sizeof(buf), "Enemy");
-        else if (c.espDist)         snprintf(buf, sizeof(buf), "%.0fm", dist);
-        if (buf[0]) Label(dl, ImVec2(pa.x, y0 - 14.f), IM_COL32(255, 255, 255, 255), buf);
-    }
-    if (c.espItems) {
-        static const char* nm[] = {"Health", "Ammo", "Weapon", "Food", "Drink"};
-        ImU32 colI = Col3(c.itemCol);
-        for (const Item& it : Items()) {
-            if (!Valid(it.obj) || !Rd<void*>(it.obj, 0x10)) continue;      // destroyed Unity object
-            void* tr = CompTr(it.obj); V3 p, sp;
-            if (!tr || !TrPos(tr, p)) continue;
-            float d = Len3(p - f.cpos); if (d > c.espMaxDist) continue;
-            if (!W2S(f.cam, p, sp) || sp.z <= 0.f) continue;
-            ImVec2 q(sp.x * sx, (f.sh - sp.y) * sy);
-            dl->AddCircleFilled(q, 3.5f, colI, 10);
-            dl->AddCircle(q, 5.5f, IM_COL32(0, 0, 0, 200), 12, 1.2f);
-            char buf[40]; snprintf(buf, sizeof(buf), "%s %.0fm", nm[it.kind], d);
-            Label(dl, ImVec2(q.x, q.y + 7.f), colI, buf);
-        }
-    }
-}
-
-inline void DrawRadar(Cfg& c) {
-    Frame& f = F(); if (!f.ok) return;
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    float rad = c.radarSize * 0.5f;
-    ImVec2 cen(rad + 12.f, g_safeTop + 70.f + rad);
-    dl->AddCircleFilled(cen, rad, IM_COL32(8, 8, 18, 170), 48);
-    dl->AddCircle(cen, rad, IM_COL32(124, 77, 255, 200), 48, 1.5f);
-    dl->AddLine(ImVec2(cen.x - rad, cen.y), ImVec2(cen.x + rad, cen.y), IM_COL32(255, 255, 255, 30));
-    dl->AddLine(ImVec2(cen.x, cen.y - rad), ImVec2(cen.x, cen.y + rad), IM_COL32(255, 255, 255, 30));
-    float fl = sqrtf(f.fwd.x * f.fwd.x + f.fwd.z * f.fwd.z); if (fl < 1e-4f) fl = 1.f;
-    float fx = f.fwd.x / fl, fz = f.fwd.z / fl;          // forward on the ground plane
-    float rx = fz, rz = -fx;                              // right on the ground plane
-    ImU32 colE = Col3(c.espCol);
-    for (int i = 0; i < f.n; i++) {
-        V3 d = f.t[i].pos - f.cpos;
-        float px = (d.x * rx + d.z * rz) / c.radarRange * rad;
-        float py = (d.x * fx + d.z * fz) / c.radarRange * rad;
-        float len = sqrtf(px * px + py * py);
-        if (len > rad - 4.f) { float k = (rad - 4.f) / len; px *= k; py *= k; }
-        dl->AddCircleFilled(ImVec2(cen.x + px, cen.y - py), 3.2f, colE, 10);
-    }
-    dl->AddTriangleFilled(ImVec2(cen.x, cen.y - 6), ImVec2(cen.x - 4.5f, cen.y + 4), ImVec2(cen.x + 4.5f, cen.y + 4), IM_COL32(255, 255, 255, 255));
-}
-
-// line from the crosshair to the enemy that is currently locked inside the FOV
-inline void DrawLockLine(Cfg& c, V3 pt, bool hard) {
-    Frame& f = F(); if (!f.ok) return;
-    V3 sp; if (!W2S(f.cam, pt, sp) || sp.z <= 0.f) return;
-    ImGuiIO& io = ImGui::GetIO(); ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImVec2 cen(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
-    ImVec2 q(sp.x * io.DisplaySize.x / (float)f.sw, (f.sh - sp.y) * io.DisplaySize.y / (float)f.sh);
-    ImU32 col = hard ? IM_COL32(255, 70, 70, 255) : Col3(c.aimCol, 0.95f);
-    dl->AddLine(cen, q, IM_COL32(0, 0, 0, 200), 3.5f);
-    dl->AddLine(cen, q, col, 1.8f);
-    dl->AddCircle(q, 8.f, IM_COL32(0, 0, 0, 200), 20, 3.f);
-    dl->AddCircle(q, 8.f, col, 20, 1.6f);
-    dl->AddCircleFilled(q, 2.2f, col, 8);
-    Label(dl, ImVec2(q.x, q.y - 24.f), col, hard ? "LOCK" : "SILENT");
-}
-
-inline void DrawFovCircle(Cfg& c, float deg, float alpha) {
-    Frame& f = F(); if (!f.ok) return;
+inline void TouchScroll(ScrollState& st) {
     ImGuiIO& io = ImGui::GetIO();
-    deg = Clampf(deg, 0.5f, 80.f);
-    float half = tanf(f.fov * 0.5f * 0.0174533f);
-    float rpx = tanf(deg * 0.0174533f) / half * (io.DisplaySize.y * 0.5f);
-    ImGui::GetBackgroundDrawList()->AddCircle(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), rpx, Col3(c.aimCol, alpha), 64, 1.2f);
+    float dt = io.DeltaTime;
+    float maxY = ImGui::GetScrollMaxY();
+
+    if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+        st.armed = true; st.dragging = false; st.vel = 0.f;
+        st.scrollAtClick = ImGui::GetScrollY();
+    }
+    if (st.armed) {
+        if (io.MouseDown[0]) {
+            ImVec2 d = io.MousePos - io.MouseClickedPos[0];
+            if (!st.dragging && !g_sliderLockPrev && fabsf(d.y) > kDragThr && fabsf(d.y) >= fabsf(d.x)) {
+                st.dragging = true; g_scrolling = true;
+            }
+            if (st.dragging) {
+                ImGui::ClearActiveID();   // cancel taps on checkboxes/buttons under the finger
+                float target = ImClamp(st.scrollAtClick - d.y, 0.f, maxY);
+                float prev = ImGui::GetScrollY();
+                ImGui::SetScrollY(target);
+                float v = (target - prev) / dt;
+                st.vel = ImLerp(st.vel, ImClamp(v, -3000.f, 3000.f), 0.4f);
+            }
+        } else {
+            st.armed = false; st.dragging = false; g_scrolling = false;
+        }
+    } else if (fabsf(st.vel) > 6.f) {      // inertia after release
+        float ny = ImClamp(ImGui::GetScrollY() + st.vel * dt, 0.f, maxY);
+        ImGui::SetScrollY(ny);
+        if (ny <= 0.f || ny >= maxY) st.vel = 0.f;
+        st.vel *= expf(-3.2f * dt);
+    } else {
+        st.vel = 0.f;
+    }
 }
 
-inline void ProcessWeapon(void* wb, Cfg& c, Offs& o) {
-    if (!Valid(wb)) return;
-    auto& t = c.t;
-    if (t[T_AMMO]) {
-        int clip = Rd<int>(wb, o.wb_clip), mx = Rd<int>(wb, o.wb_max);
-        if (clip > 0 && clip < 100000) Set<int>(wb, o.wb_left, clip);
-        if (mx > 0 && mx < 100000)     Set<int>(wb, o.wb_ammo, mx);
-    }
-    Patch<float>(wb, o.wb_ku,    t[T_NORECOIL], 0.f);  Patch<float>(wb, o.wb_ks,    t[T_NORECOIL], 0.f);
-    Patch<float>(wb, o.wb_kr,    t[T_NORECOIL], 0.f);  Patch<float>(wb, o.wb_kuamt, t[T_NORECOIL], 0.f);
-    Patch<float>(wb, o.wb_ksamt, t[T_NORECOIL], 0.f);  Patch<float>(wb, o.wb_kramt, t[T_NORECOIL], 0.f);
-    Patch<float>(wb, o.wb_kbu,   t[T_NORECOIL], 0.f);  Patch<float>(wb, o.wb_kbz,   t[T_NORECOIL], 0.f);
-    Patch<float>(wb, o.wb_spread,  t[T_NOSPREAD], 0.f); Patch<float>(wb, o.wb_spramt, t[T_NOSPREAD], 0.f);
-    Patch<float>(wb, o.wb_swz, t[T_NOSWAY], 0.f);  Patch<float>(wb, o.wb_swzm, t[T_NOSWAY], 0.f);
-    Patch<float>(wb, o.wb_swi, t[T_NOSWAY], 0.f);  Patch<float>(wb, o.wb_swiz, t[T_NOSWAY], 0.f);
-    PatchMul<float>(wb, o.wb_rate, t[T_RAPID], c.rapidMul > 0.01f ? 1.f / c.rapidMul : 1.f);   // fireRate = seconds between shots
-    Patch<uint8_t>(wb, o.wb_semi,  t[T_AUTO], 0);  Patch<uint8_t>(wb, o.wb_burst, t[T_AUTO], 0);
-    PatchMul<int>  (wb, o.wb_dmg,    t[T_DMG], c.dmgMul);
-    PatchMul<float>(wb, o.wb_dmgamt, t[T_DMG], c.dmgMul);
-    PatchMul<float>(wb, o.wb_reload, t[T_FASTRELOAD], 0.2f);
-    PatchMul<float>(wb, o.wb_range,    t[T_RANGE], 5.f);
-    PatchMul<float>(wb, o.wb_rangeamt, t[T_RANGE], 5.f);
-    Patch<uint8_t>(wb, o.wb_silent, t[T_SILENT], 1);
+// thin auto-hiding scroll indicator (visual only)
+inline void ScrollIndicator(ScrollState& st) {
+    float dt = ImGui::GetIO().DeltaTime;
+    float maxY = ImGui::GetScrollMaxY();
+    bool act = (st.armed && st.dragging) || fabsf(st.vel) > 6.f;
+    st.bar += ((act ? 1.f : 0.f) - st.bar) * (1.f - expf(-(act ? 20.f : 2.2f) * dt));
+    if (maxY < 1.f || st.bar < 0.01f) return;
+    ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
+    float bh = ImMax(U(24), ws.y * ws.y / (ws.y + maxY));
+    float by = wp.y + (ImGui::GetScrollY() / maxY) * (ws.y - bh);
+    float x1 = wp.x + ws.x - U(2), x0 = x1 - U(3);
+    ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(x0, by), ImVec2(x1, by + bh),
+        Al(IM_COL32(150, 110, 255, (int)(170.f * st.bar))), U(2));
 }
-
-inline void Tick() {
-    Cfg& c = C(); Rt& r = R(); auto& t = c.t;
-    static double last = 0; double now = NowSec();
-    float dt = (float)(now - last); last = now; if (dt <= 0.f || dt > 0.1f) dt = 1.f / 60.f;
-
-    bool any = false;   for (bool b : t) any |= b;
-    bool anyAct = false; for (bool b : c.act) anyAct |= b;
-    static bool prevAny = false;
-    if (!any && !anyAct && !prevAny) { g_status = 0; return; }
-    prevAny = any;                                  // one extra pass after the last toggle is switched off = restore
-    if (!Resolve(now)) { for (bool& b : c.act) b = false; return; }
-    Offs& o = r.o;
-
-    void* ui = SGet(s_ui);
-    void* pl = ui ? Ptr(ui, o.ui_player) : nullptr;
-    static void* lastPl = nullptr;
-    if (pl != lastPl) { Orig().clear(); lastPl = pl; }   // new level / new player: drop stale pointers
-    g_status = pl ? 4 : 3;
-
-    // ---------- enemy list ----------
-    void* enemies[256]; int ne = 0;
-    {
-        void* sp = SGet(s_sp);
-        void* lst = sp ? Ptr(sp, o.sp_active) : nullptr;
-        void* items = lst ? Ptr(lst, 0x10) : nullptr;
-        int cnt = lst ? Rd<int>(lst, 0x18) : 0;
-        if (items && cnt > 0 && cnt <= 256)
-            for (int i = 0; i < cnt; i++) { void* a = Ptr(items, 0x20 + 8 * i); if (a) enemies[ne++] = a; }
-    }
-
-    // ---------- camera snapshot, ESP, radar, kill aura ----------
-    Frame& fr = F(); fr.ok = false; fr.n = 0;
-    if (t[T_ESP] || t[T_RADAR] || t[T_AIM] || t[T_SILENT_AIM] || t[T_AURA]) {
-        BuildFrame(enemies, ne, o);
-        static double nextItems = 0;
-        if (t[T_ESP] && c.espItems && now >= nextItems) { nextItems = now + 1.0; RefreshItems(); }
-        if (fr.ok) {
-            if (t[T_ESP])   DrawEsp(c);
-            if (t[T_RADAR]) DrawRadar(c);
-            if (c.aimDraw && t[T_AIM])        DrawFovCircle(c, c.aimFov, 0.85f);
-            if (c.aimDraw && t[T_SILENT_AIM]) DrawFovCircle(c, c.silentFov, 0.45f);
-            if (c.aimLine) {
-                V3 lp{0, 0, 0};
-                if (t[T_AIM] && PickTarget(fr, c.aimFov, c.aimMaxDist, c.aimBone, c.aimYOff, &lp))              DrawLockLine(c, lp, true);
-                else if (t[T_SILENT_AIM] && PickTarget(fr, c.silentFov, c.aimMaxDist, c.aimBone, c.aimYOff, &lp)) DrawLockLine(c, lp, false);
-            }
-            static double nextAura = 0;
-            if (t[T_AURA] && now >= nextAura) {
-                const float step = 0.25f; nextAura = now + step;
-                for (int i = 0; i < fr.n; i++)
-                    if (Len3(fr.t[i].pos - fr.cpos) <= c.auraRadius) HurtTarget(fr.t[i].cd, c.auraDps * step);
-            }
-        }
-    }
-
-    // ---------- player ----------
-    if (pl) {
-        void* walker = Ptr(pl, o.pl_walker);
-        void* pw     = Ptr(pl, o.pl_weapons);
-        void* ml     = Ptr(pl, o.pl_look);
-        void* curWb  = pw ? Ptr(pw, o.pw_cur) : nullptr;
-
-        // third person: the game ships its own TP camera (CameraControl); we just unlock and drive it
-        if (void* cc = Ptr(pl, o.pl_camctl)) {
-            bool on = t[T_TP];
-            Patch<uint8_t>(cc, o.cc_allowtp, on, 1);
-            Patch<uint8_t>(cc, o.cc_tpact,   on, 1);
-            Patch<float>(cc, o.cc_minzoom,  on, 0.5f);
-            Patch<float>(cc, o.cc_maxzoom,  on, 30.f);
-            Patch<float>(cc, o.cc_zoomdist, on, c.tpDist);
-            Patch<float>(cc, o.cc_offset,     on, c.tpSide);
-            Patch<float>(cc, o.cc_offset + 4, on, c.tpHeight);
-            void* pcd = Ptr(cc, o.cc_pc);
-            Patch<uint8_t>(pcd, o.pc_vis, on, 1);          // show the player's body
-        }
-        if (ml) Patch<uint8_t>(ml, o.ml_tp, t[T_TP], 1);
-
-        Patch<float>(pl, o.pl_maxhp, t[T_HPBOOST], c.maxHp);
-        float maxhp = Rd<float>(pl, o.pl_maxhp), hp = Rd<float>(pl, o.pl_hp);
-        Patch<uint8_t>(pl, o.pl_inv, t[T_GOD], 1);
-        if ((t[T_INFHP] || t[T_GOD]) && hp > 0.f && hp < maxhp) Set<float>(pl, o.pl_hp, maxhp);
-        if (c.act[A_HEAL] && hp > 0.f) Set<float>(pl, o.pl_hp, maxhp);
-        Patch<uint8_t>(pl, o.pl_regen,  t[T_REGEN], 1);
-        Patch<float>  (pl, o.pl_regrate, t[T_REGEN], c.regenRate);
-        Patch<float>  (pl, o.pl_regdel,  t[T_REGEN], 0.f);
-        Patch<float>  (pl, o.pl_maxreg,  t[T_REGEN], maxhp);
-
-        if (walker) {
-            PatchMul<float>(walker, o.wk_walk,   t[T_SPEED], c.speedMul);
-            PatchMul<float>(walker, o.wk_sprint, t[T_SPEED], c.speedMul);
-            PatchMul<float>(walker, o.wk_jump,   t[T_JUMP],  c.jumpMul);
-            Patch<uint8_t>(walker, o.wk_limspr, t[T_STAMINA], 0);
-            if (t[T_STAMINA]) Set<uint8_t>(walker, o.wk_stamdep, 0);
-            Patch<float>(walker, o.wk_fall, t[T_NOFALL], 0.f);
-            Patch<uint8_t>(walker, o.wk_prone,   t[T_MOVES], 1);  Patch<uint8_t>(walker, o.wk_ajump, t[T_MOVES], 1);
-            Patch<uint8_t>(walker, o.wk_crouch,  t[T_MOVES], 1);  Patch<uint8_t>(walker, o.wk_lean,  t[T_MOVES], 1);
-            Patch<uint8_t>(walker, o.wk_asprint, t[T_MOVES], 1);
-        }
-
-        if (pw) {
-            void* arr = Ptr(pw, o.pw_beh);
-            int n = arr ? Rd<int>(arr, 0x18) : 0; if (n < 0 || n > 64) n = 0;
-            void* cur = Ptr(pw, o.pw_cur); bool curSeen = false;
-            for (int i = 0; i < n; i++) { void* wb = Ptr(arr, 0x20 + 8 * i); if (wb == cur) curSeen = true; ProcessWeapon(wb, c, o); }
-            if (cur && !curSeen) ProcessWeapon(cur, c, o);
-        }
-
-        // silent aim: when the current weapon fires, the shot is also credited to the best target inside the FOV
-        // (camera never moves; the check does not look at walls)
-        if (t[T_SILENT_AIM] && fr.ok && curWb) {
-            static void* lastWb = nullptr; static double lastLf = 0.0;
-            double lf = Rd<double>(curWb, o.wb_lastfire);
-            if (curWb == lastWb && lf != lastLf && lf > 0.0) {
-                const Tgt* tg = PickTarget(fr, c.silentFov, c.aimMaxDist, c.aimBone, c.aimYOff, nullptr);
-                if (tg && (float)(rand() % 100) < c.silentChance) {
-                    float dmg = Rd<float>(curWb, o.wb_dmgamt);
-                    if (!(dmg > 0.f && dmg < 1e6f)) dmg = (float)Rd<int>(curWb, o.wb_dmg);
-                    if (!(dmg > 0.f && dmg < 1e6f)) dmg = 25.f;
-                    int pel = Rd<int>(curWb, o.wb_proj); if (pel < 1 || pel > 12) pel = 1;
-                    HurtTarget(tg->cd, dmg * (float)pel);
-                }
-            }
-            lastWb = curWb; lastLf = lf;
-        }
-
-        if (ml) {
-            if (t[T_NORECOIL]) { Set<float>(ml, o.ml_recx, 0.f); Set<float>(ml, o.ml_recy, 0.f); }
-            float rx = Rd<float>(ml, o.ml_rx), ry = Rd<float>(ml, o.ml_ry);
-            bool touched = false;
-            if (t[T_AIM] && fr.ok) {
-                bool trig = c.aimMode == 0 ||
-                            (c.aimMode == 1 && curWb && Rd<uint8_t>(curWb, o.wb_shoot)) ||
-                            (c.aimMode == 2 && Rd<uint8_t>(pl, o.pl_zoomed));
-                V3 pt{0, 0, 0};
-                const Tgt* tg = trig ? PickTarget(fr, c.aimFov, c.aimMaxDist, c.aimBone, c.aimYOff, &pt) : nullptr;
-                if (tg) {
-                    V3 d = pt - fr.cpos; float dist = Len3(d);
-                    float dyaw = WrapDeg(atan2f(d.x, d.z) * 57.29578f - atan2f(fr.fwd.x, fr.fwd.z) * 57.29578f);
-                    float dpit = asinf(Clampf(d.y / dist, -1.f, 1.f)) * 57.29578f - asinf(Clampf(fr.fwd.y, -1.f, 1.f)) * 57.29578f;
-                    float k = fminf(1.f, c.aimSmooth * dt);
-                    rx += dyaw * k; ry += (c.invertPitch ? -1.f : 1.f) * dpit * k; touched = true;
-                }
-            }
-            if (t[T_SPIN]) { rx += (c.spinReverse ? -1.f : 1.f) * c.spinDps * dt; touched = true; }
-            if (t[T_WOBBLE]) {
-                float w = 6.2831853f * c.wobbleFreq, ph = (float)now;
-                ry += cosf(ph * w) * c.wobbleAmp * w * dt;                    // pitch sways +-amp degrees
-                rx += cosf(ph * w * 0.71f) * c.wobbleAmp * 0.6f * w * 0.71f * dt;  // yaw drifts slower
-                touched = true;
-            }
-            if (touched) {
-                rx = fmodf(rx, 360.f); if (rx > 180.f) rx -= 360.f; if (rx < -180.f) rx += 360.f;
-                float mn = Rd<float>(ml, o.ml_miny), mx = Rd<float>(ml, o.ml_maxy);
-                if (mn > -179.f && mx < 179.f && mn < mx) { if (ry < mn) ry = mn; if (ry > mx) ry = mx; }
-                Set<float>(ml, o.ml_rx, rx); Set<float>(ml, o.ml_ry, ry);
-            }
-        }
-    }
-
-    // ---------- enemies ----------
-    static double nextScale = 0; bool doScale = now >= nextScale; if (doScale) nextScale = now + 0.2;
-    static std::unordered_map<void*, V3> scaleOrig;
-    if (scaleOrig.size() > 2048) scaleOrig.clear();
-    for (int i = 0; i < ne; i++) {
-        void* ai = enemies[i]; void* cd = Ptr(ai, o.ai_cd);
-        if (cd) {
-            if (t[T_E_ONEHIT] && Rd<float>(cd, o.cd_hp) > 1.f) Set<float>(cd, o.cd_hp, 1.f);
-            if (c.act[A_KILLALL]) {
-                if (r.dieM && r.invoke && r.m_params && r.m_params(r.dieM) == 0) { void* exc = nullptr; r.invoke(r.dieM, cd, nullptr, &exc); }
-                else Set<float>(cd, o.cd_hp, 0.f);
-            }
-            void* tr = Ptr(cd, o.cd_tr);
-            if (tr && doScale && CanScale()) {
-                auto it = scaleOrig.find(tr);
-                if (t[T_E_SCALE]) {
-                    V3 base;
-                    if (it == scaleOrig.end()) { if (!GetScale(tr, base)) continue; scaleOrig[tr] = base; } else base = it->second;
-                    SetScale(tr, V3{base.x * c.enemyScale, base.y * c.enemyScale, base.z * c.enemyScale});
-                } else if (it != scaleOrig.end()) { SetScale(tr, it->second); scaleOrig.erase(it); }
-            }
-        }
-        Patch<float>(ai, o.ai_shoot,  t[T_E_PACIFY], 0.f);  Patch<float>(ai, o.ai_attack, t[T_E_PACIFY], 0.f);
-        Patch<float>(ai, o.ai_attamt, t[T_E_PACIFY], 0.f);  Patch<float>(ai, o.ai_listen, t[T_E_PACIFY], 0.f);
-        PatchMul<float>(ai, o.ai_run,  t[T_E_SLOW], c.enemySpeed);
-        PatchMul<float>(ai, o.ai_walk, t[T_E_SLOW], c.enemySpeed);
-    }
-
-    // ---------- level / items ----------
-    if (c.act[A_WIN]) { void* ec = SGet(s_ec); if (ec) Set<int>(ec, o.ec_left, 0); }
-    void* ds = SGet(s_ds);
-    if (ds) {
-        if (t[T_PACKS]) {
-            if (Rd<int>(ds, o.ds_packs) < 99) Set<int>(ds, o.ds_packs, 99);
-            if (Rd<int>(ds, o.ds_gren)  < 99) Set<int>(ds, o.ds_gren, 99);
-            if (Rd<int>(ds, o.ds_spins) < 99) Set<int>(ds, o.ds_spins, 99);
-        }
-        if (c.act[A_COINS]) Set<float>(ds, o.ds_total, Rd<float>(ds, o.ds_total) + 100000.f);
-    }
-    if (c.act[A_UNLOCK] || c.act[A_FREEPRICE]) {
-        void* ws = SGet(s_ws); void* arr = ws ? Ptr(ws, o.ws_all) : nullptr;
-        int n = arr ? Rd<int>(arr, 0x18) : 0; if (n < 0 || n > 256) n = 0;
-        for (int i = 0; i < n; i++) {
-            void* w = Ptr(arr, 0x20 + 8 * i); if (!w) continue;
-            if (c.act[A_UNLOCK])    Set<uint8_t>(w, o.wp_locked, 0);
-            if (c.act[A_FREEPRICE]) Set<float>(w, o.wp_price, 0.f);
-        }
-        if (ws && c.act[A_UNLOCK] && n > 0) Set<int>(ws, o.ws_unl, n);
-    }
-
-    // ---------- world ----------
-    static bool tsOn = false;
-    if (r.setTimeScale) {
-        if (t[T_GAMESPEED]) { r.setTimeScale(c.gameSpeed); tsOn = true; }
-        else if (tsOn)      { r.setTimeScale(1.f); tsOn = false; }
-    }
-    static bool gravOn = false; static V3 gravOrig{0.f, -9.81f, 0.f};
-    if (t[T_GRAV] && (r.setGravInj || r.setGravVal)) {
-        if (!gravOn) {
-            gravOn = true;
-            if (r.getGravInj) r.getGravInj(&gravOrig); else if (r.getGravVal) gravOrig = r.getGravVal();
-        }
-        V3 g{0.f, c.gravY, 0.f};
-        if (r.setGravInj) r.setGravInj(&g); else r.setGravVal(g);
-    } else if (gravOn) {
-        gravOn = false;
-        V3 g = gravOrig;
-        if (r.setGravInj) r.setGravInj(&g); else if (r.setGravVal) r.setGravVal(g);
-    }
-
-    // ---------- camera FOV ----------
-    {
-        static bool fovOn = false; static float fovOrig = 60.f;
-        if (t[T_FOV] && r.mSetFov && r.mGetFov) {
-            void* cam = MainCam();
-            if (Valid(cam)) {
-                if (!fovOn) { CamFloat(r.mGetFov, cam, fovOrig); fovOn = true; }
-                float v = c.fovVal; void* a[1] = { &v }; Inv(r.mSetFov, cam, a);
-            }
-        } else if (fovOn) {
-            void* cam = MainCam();
-            if (Valid(cam)) { float v = fovOrig; void* a[1] = { &v }; Inv(r.mSetFov, cam, a); }
-            fovOn = false;
-        }
-    }
-
-    // ---------- top pill: A = enemies alive, B = player HP ----------
-    if (t[T_PILL]) {
-        ArssMenu::S().countA = ne;
-        ArssMenu::S().countB = pl ? (int)Rd<float>(pl, o.pl_hp) : 0;
-    }
-    for (bool& b : c.act) b = false;
-}
-
-inline const char* StatusText() {
-    switch (g_status) {
-        case 1:  return "il2cpp API not found";
-        case 2:  return "Waiting for game...";
-        case 3:  return "Ready - no player (open a level)";
-        case 4:  return "Ready - player found";
-        default: return "Idle";
-    }
-}
-} // namespace Game
 
 // ---------------- style ----------------
 inline void ApplyStyle() {
@@ -1032,7 +165,7 @@ inline void ApplyStyle() {
     s.WindowBorderSize = 1.f; s.ChildBorderSize = 1.f; s.FrameBorderSize = 0.f; s.PopupBorderSize = 1.f;
     s.WindowPadding = ImVec2(12, 10);  s.FramePadding = ImVec2(7, 5);
     s.ItemSpacing = ImVec2(10, 9);     s.ItemInnerSpacing = ImVec2(8, 6);
-    s.ScrollbarSize = 12.f;             s.GrabMinSize = 14.f;
+    s.ScrollbarSize = 4.f;             s.GrabMinSize = 14.f;
 
     ImVec4* c = s.Colors;
     c[ImGuiCol_Text]             = ImVec4(0.93f, 0.93f, 0.97f, 1.f);
@@ -1056,68 +189,211 @@ inline void ApplyStyle() {
     c[ImGuiCol_ScrollbarBg]      = ImVec4(0, 0, 0, 0);
     c[ImGuiCol_ScrollbarGrab]    = ImVec4(0.486f, 0.302f, 1.f, 0.55f);
     c[ImGuiCol_Separator]        = ImVec4(1, 1, 1, 0.07f);
+
+    s.ScaleAllSizes(kS);   // -> 70% of every padding / rounding / spacing
 }
 
 // ---------------- widgets ----------------
 inline bool Switch(const char* id, bool* v) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
-    const float w = 44.f, h = 22.f;
-    ImGui::InvisibleButton(id, ImVec2(w, h));
+    const float w = U(44.f), h = U(22.f);
     bool changed = false;
-    if (ImGui::IsItemClicked()) { *v = !*v; changed = true; }
-    ImU32 bg   = *v ? ImGui::GetColorU32(kAccent) : IM_COL32(225, 225, 235, 255);
-    ImU32 knob = *v ? IM_COL32(255, 255, 255, 255) : IM_COL32(20, 20, 32, 255);
+    if (ImGui::InvisibleButton(id, ImVec2(w, h))) { *v = !*v; changed = true; }
+    ImGuiID gid = ImGui::GetItemID();
+    float t  = Anim(gid ^ 0xA11u, *v ? 1.f : 0.f, 16.f);
+    float pr = Anim(gid ^ 0xB22u, ImGui::IsItemActive() ? 1.f : 0.f, 22.f);
+
+    ImU32 bg = ImGui::GetColorU32(ImLerp(ImVec4(0.88f, 0.88f, 0.92f, 1.f), kAccent, t));
     dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), bg, h * 0.5f);
-    float kx = *v ? p.x + w - h * 0.5f : p.x + h * 0.5f;
-    dl->AddCircleFilled(ImVec2(kx, p.y + h * 0.5f), h * 0.5f - 4.f, knob, 20);
+    float r  = h * 0.5f - U(4.f) + pr * U(1.5f);
+    float kx = p.x + h * 0.5f + (w - h) * t;
+    if (t > 0.02f)
+        dl->AddCircleFilled(ImVec2(kx, p.y + h * 0.5f), r + U(3.5f), Al(IM_COL32(150, 110, 255, (int)(60.f * t))), 20);
+    ImU32 knob = ImGui::GetColorU32(ImLerp(ImVec4(0.08f, 0.08f, 0.13f, 1.f), ImVec4(1, 1, 1, 1), t));
+    dl->AddCircleFilled(ImVec2(kx, p.y + h * 0.5f), r, knob, 24);
     return changed;
 }
 
-inline bool SliderRow(const char* label, float* v, float mn, float mx, const char* fmt) {
+// animated checkbox (tap on release, so dragging to scroll never toggles)
+inline bool Check(const char* label, bool* v) {
     ImGui::PushID(label);
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.52f);
-    bool r = ImGui::SliderFloat("##s", v, mn, mx, fmt);
-    ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    float h = ImGui::GetFrameHeight();
+    float bx = U(18.f);
+    bool changed = false;
+    if (ImGui::InvisibleButton("##c", ImVec2(w, h))) { *v = !*v; changed = true; }
+    ImGuiID gid = ImGui::GetItemID();
+    float t  = Anim(gid ^ 0xA11u, *v ? 1.f : 0.f, 16.f);
+    float pr = Anim(gid ^ 0xB22u, ImGui::IsItemActive() ? 1.f : 0.f, 22.f);
+
+    ImVec2 b0(p.x, p.y + (h - bx) * 0.5f), b1(b0.x + bx, b0.y + bx);
+    ImVec4 offc = ImLerp(ImVec4(0.115f, 0.105f, 0.185f, 1.f), ImVec4(0.18f, 0.15f, 0.30f, 1.f), pr);
+    dl->AddRectFilled(b0, b1, ImGui::GetColorU32(ImLerp(offc, kAccent, t)), U(6.f));
+    dl->AddRect(b0, b1, Al(IM_COL32(124, 77, 255, (int)(70.f + 100.f * t))), U(6.f), 0, 1.f);
+    if (t > 0.05f) {   // check mark draws in
+        float cx = b0.x + bx * 0.5f, cy = b0.y + bx * 0.5f;
+        ImVec2 a(cx - bx * 0.24f, cy + bx * 0.02f);
+        ImVec2 m(cx - bx * 0.06f, cy + bx * 0.20f);
+        ImVec2 e(cx + bx * 0.26f, cy - bx * 0.18f);
+        ImVec2 pts[3] = { a, m, ImLerp(m, e, ImClamp(t, 0.f, 1.f)) };
+        dl->AddPolyline(pts, 3, Al(IM_COL32(255, 255, 255, (int)(255.f * t))), ImDrawFlags_None, U(2.2f));
+    }
+    ImVec4 tc = ImLerp(ImVec4(0.72f, 0.72f, 0.82f, 1.f), ImVec4(0.96f, 0.96f, 1.f, 1.f), t);
+    dl->AddText(ImVec2(b1.x + U(9.f), p.y + (h - ImGui::GetTextLineHeight()) * 0.5f), ImGui::GetColorU32(tc), label);
     ImGui::PopID();
-    return r;
+    return changed;
 }
 
-inline bool ComboRow(const char* label, int* cur, const char* const* items, int n, float frac = 0.52f) {
+// slider: horizontal drag changes the value, vertical drag scrolls the page
+struct SliderDrag { ImGuiID id = 0; int mode = 0; };   // mode 0 undecided / 1 slide / 2 scroll
+inline SliderDrag g_sd;
+
+inline bool SliderRow(const char* label, float* v, float mn, float mx, const char* fmt) {
     ImGui::PushID(label);
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * frac);
-    bool r = ImGui::Combo("##c", cur, items, n);
+    ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float w = ImGui::GetContentRegionAvail().x * 0.52f;
+    float h = ImGui::GetFrameHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGuiID id = ImGui::GetID("##s");
+    ImGui::InvisibleButton("##s", ImVec2(w, h));
+    bool active = ImGui::IsItemActive();
+    bool changed = false;
+    const float gw = U(8.f);                       // grab width
+    auto setFromX = [&](float x) {
+        float t = ImClamp((x - p.x - gw * 0.5f) / (w - gw), 0.f, 1.f);
+        float nv = mn + (mx - mn) * t;
+        if (nv != *v) { *v = nv; changed = true; }
+    };
+    if (ImGui::IsItemActivated()) { g_sd.id = id; g_sd.mode = 0; }
+    if (active && g_sd.id == id) {
+        if (g_sd.mode == 0) {
+            ImVec2 d = io.MousePos - io.MouseClickedPos[0];
+            if (fabsf(d.x) > kDragThr || fabsf(d.y) > kDragThr)
+                g_sd.mode = (fabsf(d.x) > fabsf(d.y)) ? 1 : 2;
+        }
+        if (g_sd.mode == 1) { setFromX(io.MousePos.x); g_sliderLock = true; }
+    }
+    if (ImGui::IsItemDeactivated() && g_sd.id == id && g_sd.mode == 0 && !g_scrolling)
+        setFromX(io.MouseClickedPos[0].x);         // plain tap = jump to that spot
+
+    float t  = ImClamp((*v - mn) / (mx - mn), 0.f, 1.f);
+    float st = Anim(id ^ 0xD44u, t, 28.f);         // smooth fill
+    float pr = Anim(id ^ 0xE55u, (active && g_sd.mode == 1) ? 1.f : 0.f, 20.f);
+    float gx = p.x + gw * 0.5f + (w - gw) * st;
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
+        ImGui::GetColorU32(ImLerp(ImVec4(0.115f, 0.105f, 0.185f, 1.f), ImVec4(0.15f, 0.13f, 0.25f, 1.f), pr)), U(7.f));
+    ImU32 c1 = ImGui::GetColorU32(ImVec4(0.38f, 0.24f, 0.80f, 1.f)), c2 = ImGui::GetColorU32(kAccent);
+    float fx = ImMax(gx, p.x + U(8.f));
+    dl->AddRectFilled(p, ImVec2(fx, p.y + h), c1, U(7.f));
+    dl->AddRectFilledMultiColor(ImVec2(p.x + U(7.f), p.y), ImVec2(fx - U(1.f), p.y + h), c1, c2, c2, c1);
+    float gh = h - U(6.f) + pr * U(2.f);
+    dl->AddRectFilled(ImVec2(gx - gw * 0.5f, p.y + h * 0.5f - gh * 0.5f), ImVec2(gx + gw * 0.5f, p.y + h * 0.5f + gh * 0.5f),
+                      Al(IM_COL32(255, 255, 255, 245)), U(4.f));
+    char buf[48]; snprintf(buf, sizeof(buf), fmt, *v);
+    ImVec2 ts = ImGui::CalcTextSize(buf);
+    float tx = p.x + (w - ts.x) * 0.5f;
+    dl->AddText(ImVec2(tx + 1.f, p.y + (h - ts.y) * 0.5f + 1.f), Al(IM_COL32(0, 0, 0, 120)), buf);
+    dl->AddText(ImVec2(tx, p.y + (h - ts.y) * 0.5f), ImGui::GetColorU32(ImGuiCol_Text), buf);
+
     ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label);
     ImGui::PopID();
-    return r;
+    return changed;
+}
+
+// dropdown: opens on tap (release), so scrolling over it never opens it
+inline bool ComboRow(const char* label, int* cur, const char* const* items, int n, float frac = 0.52f) {
+    ImGui::PushID(label);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float w = ImGui::GetContentRegionAvail().x * frac;
+    float h = ImGui::GetFrameHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool tap = ImGui::InvisibleButton("##c", ImVec2(w, h));
+    ImGuiID gid = ImGui::GetItemID();
+    float pr = Anim(gid ^ 0xB22u, ImGui::IsItemActive() ? 1.f : 0.f, 22.f);
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
+        ImGui::GetColorU32(ImLerp(ImVec4(0.115f, 0.105f, 0.185f, 1.f), ImVec4(0.18f, 0.15f, 0.30f, 1.f), pr)), U(7.f));
+    dl->AddText(ImVec2(p.x + U(8.f), p.y + (h - ImGui::GetTextLineHeight()) * 0.5f),
+                ImGui::GetColorU32(ImGuiCol_Text), items[*cur]);
+    float cx = p.x + w - U(12.f), cy = p.y + h * 0.5f, a = U(3.5f);
+    dl->AddTriangleFilled(ImVec2(cx - a, cy - a * 0.5f), ImVec2(cx + a, cy - a * 0.5f), ImVec2(cx, cy + a * 0.7f),
+                          Al(IM_COL32(170, 140, 255, 255)));
+    ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label);
+
+    bool ch = false;
+    if (tap) ImGui::OpenPopup("##pop");
+    ImGui::SetNextWindowPos(ImVec2(p.x, p.y + h + U(3.f)));
+    ImGui::SetNextWindowSize(ImVec2(w, 0.f));
+    if (ImGui::BeginPopup("##pop")) {
+        for (int i = 0; i < n; i++)
+            if (ImGui::Selectable(items[i], i == *cur)) { *cur = i; ch = true; }
+        ImGui::EndPopup();
+    }
+    ImGui::PopID();
+    return ch;
 }
 
 inline void ColorRow(const char* label, float* c) {
     ImGui::PushID(label);
     ImVec4 col(c[0], c[1], c[2], 1.f);
-    if (ImGui::ColorButton("##b", col, ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip, ImVec2(28, 28)))
+    if (ImGui::ColorButton("##b", col, ImGuiColorEditFlags_NoAlpha | ImGuiColorEditFlags_NoTooltip, ImVec2(U(28.f), U(28.f))))
         ImGui::OpenPopup("##p");
     ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(label);
     if (ImGui::BeginPopup("##p")) {
+        ImGui::SetNextItemWidth(U(200.f));
         ImGui::ColorPicker3("##pick", c, ImGuiColorEditFlags_NoSidePreview | ImGuiColorEditFlags_NoSmallPreview);
         ImGui::EndPopup();
     }
     ImGui::PopID();
 }
 
-inline bool TabButton(const char* label, bool sel, ImVec2 size) {
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 10.f);
-    ImGui::PushStyleColor(ImGuiCol_Button,        sel ? kAccent : ImVec4(0, 0, 0, 0));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, sel ? kAccent : ImVec4(1, 1, 1, 0.06f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive,  kAccent);
-    ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(1, 1, 1, 1) : ImVec4(0.72f, 0.72f, 0.82f, 1));
-    bool r = ImGui::Button(label, size);
-    ImGui::PopStyleColor(4);
-    ImGui::PopStyleVar();
+inline bool ActionButton(const char* label, ImVec2 size) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool r = ImGui::InvisibleButton(label, size);
+    ImVec2 sz = ImGui::GetItemRectSize();
+    float pr = Anim(ImGui::GetItemID() ^ 0xC33u, ImGui::IsItemActive() ? 1.f : 0.f, 22.f);
+    dl->AddRectFilled(p, p + sz, ImGui::GetColorU32(ImLerp(ImVec4(0.115f, 0.105f, 0.185f, 1.f), kAccent, pr)), U(9.f));
+    dl->AddRect(p, p + sz, Al(IM_COL32(124, 77, 255, (int)(80.f + 110.f * pr))), U(9.f), 0, 1.f);
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    dl->AddText(ImVec2(p.x + (sz.x - ts.x) * 0.5f, p.y + (sz.y - ts.y) * 0.5f), Al(IM_COL32(245, 245, 255, 255)), label);
     return r;
 }
 
+// tab: the sliding highlight is drawn by Draw(); this handles text + press feedback
+inline bool TabButton(const char* label, bool sel, ImVec2 size) {
+    ImGui::PushID(label);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool r = ImGui::InvisibleButton("##t", size);
+    ImVec2 sz = ImGui::GetItemRectSize();
+    ImGuiID gid = ImGui::GetItemID();
+    float st = Anim(gid ^ 0xA11u, sel ? 1.f : 0.f, 14.f);
+    float pr = Anim(gid ^ 0xB22u, ImGui::IsItemActive() ? 1.f : 0.f, 22.f);
+    if (pr > 0.01f)
+        dl->AddRectFilled(p, p + sz, Al(IM_COL32(255, 255, 255, (int)(26.f * pr))), U(10.f));
+    ImVec4 tc = ImLerp(ImVec4(0.72f, 0.72f, 0.82f, 1.f), ImVec4(1, 1, 1, 1), st);
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    float nudge = U(3.f) * st;   // selected tab text slides a bit
+    dl->AddText(ImVec2(p.x + (sz.x - ts.x) * 0.5f + nudge, p.y + (sz.y - ts.y) * 0.5f), ImGui::GetColorU32(tc), label);
+    ImGui::PopID();
+    return r;
+}
+
+// panels fade/slide in one after another when a tab opens
+inline float g_tabT = 1.f;
+inline int   g_panelIdx = 0;
+inline float g_curOff = 0.f;
+
 inline void BeginPanel(const char* title, float width) {
+    float t = EaseOut(ImClamp(g_tabT * 1.8f - (float)g_panelIdx * 0.30f, 0.f, 1.f));
+    g_panelIdx++;
+    g_curOff = (1.f - t) * U(14.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImGui::GetStyle().Alpha * ImMax(t, 0.02f));
+    if (g_curOff > 0.f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() + g_curOff);
     ImGui::BeginChild(title, ImVec2(width, 0),
         ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_AutoResizeY,
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -1125,21 +401,26 @@ inline void BeginPanel(const char* title, float width) {
     ImVec2 p = ImGui::GetWindowPos();
     float w = ImGui::GetWindowSize().x;
     ImU32 c1 = ImGui::GetColorU32(kAccent), c2 = ImGui::GetColorU32(kAccent2);
-    dl->AddRectFilledMultiColor(ImVec2(p.x + 14, p.y), ImVec2(p.x + w - 14, p.y + 2.f), c1, c2, c2, c1);
+    dl->AddRectFilledMultiColor(ImVec2(p.x + U(14.f), p.y), ImVec2(p.x + w - U(14.f), p.y + fmaxf(1.5f, U(2.f))), c1, c2, c2, c1);
     ImGui::SetWindowFontScale(0.80f);
     ImGui::TextColored(ImVec4(0.88f, 0.88f, 0.96f, 1), "%s", title);
     ImGui::SetWindowFontScale(1.0f);
     ImGui::Spacing();
 }
-inline void EndPanel() { ImGui::EndChild(); }
+inline void EndPanel() {
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    if (g_curOff > 0.f) ImGui::SetCursorPosY(ImGui::GetCursorPosY() - g_curOff);
+}
 
 // ---------------- pages ----------------
 template <typename L, typename R>
 inline void TwoCols(float avail, L left, R right) {
-    if (avail >= 470.f) {
-        float cw = floorf((avail - 12.f) * 0.5f);
+    if (avail >= U(470.f)) {
+        float gap = U(12.f);
+        float cw = floorf((avail - gap) * 0.5f);
         ImGui::BeginGroup(); left(cw);  ImGui::EndGroup();
-        ImGui::SameLine(0, 12);
+        ImGui::SameLine(0, gap);
         ImGui::BeginGroup(); right(cw); ImGui::EndGroup();
     } else { left(avail); right(avail); }
 }
@@ -1149,13 +430,13 @@ inline void PageRadar(float avail) {
     TwoCols(avail,
         [&](float w) {
             BeginPanel("RADAR DISPLAY", w);
-            ImGui::Checkbox("Enable Radar", &s.enableRadar);
+            Check("Enable Radar", &s.enableRadar);
             static const char* modes[] = {"In-Game (HUD Sync)", "Standalone", "Overlay"};
             ComboRow("Radar Mode", &s.radarMode, modes, 3);
             SliderRow("Marker Dot Size", &s.markerDot, 0.5f, 3.0f, "%.2fx");
-            ImGui::Checkbox("Offscreen Arrows", &s.offscreenArrows);
+            Check("Offscreen Arrows", &s.offscreenArrows);
             SliderRow("Arrow Size", &s.arrowSize, 2.f, 20.f, "%.1f");
-            ImGui::Checkbox("Show Crosshair", &s.showCrosshair);
+            Check("Show Crosshair", &s.showCrosshair);
             SliderRow("Crosshair Thickness", &s.crosshairThick, 0.5f, 5.f, "%.1f px");
             EndPanel();
 
@@ -1165,7 +446,7 @@ inline void PageRadar(float avail) {
             ImGui::TextColored(kMuted, "Anyqwer/mapname.");
             ImGui::TextColored(kStatus, "Status: Maps are up to date");
             ImGui::PopTextWrapPos();
-            if (ImGui::Button("Sync & Download Maps from GitHub", ImVec2(-1, 34))) {
+            if (ActionButton("Sync & Download Maps from GitHub", ImVec2(-1, U(34.f)))) {
                 // TODO: start your map sync here
             }
             EndPanel();
@@ -1174,7 +455,7 @@ inline void PageRadar(float avail) {
             BeginPanel("RADAR COLORS", w);
             static const char* cm[] = {"Team Colors", "Static", "Health"};
             ComboRow("Color Mode", &s.colorMode, cm, 3, 0.56f);
-            ImGui::Checkbox("Enemy Border Outline", &s.enemyBorder);
+            Check("Enemy Border Outline", &s.enemyBorder);
             SliderRow("Border Thickness", &s.borderThick, 0.5f, 6.f, "%.1f");
             ImGui::PushTextWrapPos(0.f);
             ImGui::TextColored(kMuted, "Teammates and enemies tinted using competitive palette.");
@@ -1184,10 +465,10 @@ inline void PageRadar(float avail) {
             EndPanel();
 
             BeginPanel("ELEMENTS & ICONS", w);
-            ImGui::Checkbox("Show Player Names", &s.showNames);
-            ImGui::Checkbox("Show Player Health Bars", &s.showHealth);
-            ImGui::Checkbox("Show Bomb & Defusal State", &s.showBomb);
-            ImGui::Checkbox("Show Dropped Defuse Kits", &s.showKits);
+            Check("Show Player Names", &s.showNames);
+            Check("Show Player Health Bars", &s.showHealth);
+            Check("Show Bomb & Defusal State", &s.showBomb);
+            Check("Show Dropped Defuse Kits", &s.showKits);
             SliderRow("Radar Info Scale", &s.infoScale, 0.5f, 2.f, "%.2fx");
             EndPanel();
         });
@@ -1198,14 +479,14 @@ inline void PageTrigger(float avail) {
     TwoCols(avail,
         [&](float w) {
             BeginPanel("TRIGGER", w);
-            ImGui::Checkbox("Enable Trigger", &s.triggerEnable);
+            Check("Enable Trigger", &s.triggerEnable);
             SliderRow("Delay", &s.triggerDelay, 0.f, 200.f, "%.0f ms");
             EndPanel();
         },
         [&](float w) {
             BeginPanel("BHOP", w);
-            ImGui::Checkbox("Enable Bhop", &s.bhopEnable);
-            ImGui::Checkbox("Auto Strafe", &s.autoStrafe);
+            Check("Enable Bhop", &s.bhopEnable);
+            Check("Auto Strafe", &s.autoStrafe);
             EndPanel();
         });
 }
@@ -1215,9 +496,9 @@ inline void PageHud(float avail) {
     TwoCols(avail,
         [&](float w) {
             BeginPanel("HUD WIDGETS", w);
-            ImGui::Checkbox("Watermark", &s.hudWatermark);
-            ImGui::Checkbox("Keybind List", &s.hudKeybinds);
-            ImGui::Checkbox("Spectator List", &s.hudSpectators);
+            Check("Watermark", &s.hudWatermark);
+            Check("Keybind List", &s.hudKeybinds);
+            Check("Spectator List", &s.hudSpectators);
             EndPanel();
         },
         [&](float w) {
@@ -1227,259 +508,15 @@ inline void PageHud(float avail) {
         });
 }
 
-
-// ---------------- toolkit UI pages ----------------
-inline void Tog(const char* label, int idx) { ImGui::Checkbox(label, &Game::C().t[idx]); }
-inline void ActBtn(const char* label, int idx) { if (ImGui::Button(label, ImVec2(-1, 32))) Game::C().act[idx] = true; }
-inline void Note(const char* txt) { ImGui::PushTextWrapPos(0.f); ImGui::TextColored(kMuted, "%s", txt); ImGui::PopTextWrapPos(); }
-
-inline void PagePlayer(float avail) {
-    Game::Cfg& c = Game::C();
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("STATUS", w);
-            ImGui::TextColored(Game::g_status == 4 ? kStatus : kMuted, "%s", Game::StatusText());
-            Tog("Live info in top pill", Game::T_PILL);
-            Note("Pill: enemies alive | your HP");
-            EndPanel();
-            BeginPanel("SURVIVAL", w);
-            Tog("God Mode", Game::T_GOD);
-            Tog("Infinite Health", Game::T_INFHP);
-            Tog("Health Regen", Game::T_REGEN);
-            SliderRow("Regen / sec", &c.regenRate, 1.f, 200.f, "%.0f");
-            Tog("Max HP Boost", Game::T_HPBOOST);
-            SliderRow("Max HP", &c.maxHp, 100.f, 5000.f, "%.0f");
-            ActBtn("Heal Now", Game::A_HEAL);
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("MOVEMENT", w);
-            Tog("Speed Hack", Game::T_SPEED);
-            SliderRow("Speed x", &c.speedMul, 1.f, 6.f, "%.1fx");
-            Tog("Super Jump", Game::T_JUMP);
-            SliderRow("Jump x", &c.jumpMul, 1.f, 6.f, "%.1fx");
-            Tog("Infinite Stamina", Game::T_STAMINA);
-            Tog("No Fall Damage", Game::T_NOFALL);
-            Tog("Allow All Moves", Game::T_MOVES);
-            Note("Prone / crouch / lean / jump / sprint always allowed");
-            EndPanel();
-        });
-}
-
-inline void PageWeapon(float avail) {
-    Game::Cfg& c = Game::C();
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("AMMO & FIRE", w);
-            Tog("Infinite Ammo", Game::T_AMMO);
-            Tog("Rapid Fire", Game::T_RAPID);
-            SliderRow("Fire rate x", &c.rapidMul, 1.f, 10.f, "%.1fx");
-            Tog("Full Auto", Game::T_AUTO);
-            Tog("Fast Reload", Game::T_FASTRELOAD);
-            Tog("Silent Shots", Game::T_SILENT);
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("ACCURACY", w);
-            Tog("No Recoil", Game::T_NORECOIL);
-            Tog("No Spread", Game::T_NOSPREAD);
-            Tog("No Weapon Sway", Game::T_NOSWAY);
-            EndPanel();
-            BeginPanel("DAMAGE", w);
-            Tog("Damage Multiplier", Game::T_DMG);
-            SliderRow("Damage x", &c.dmgMul, 1.f, 100.f, "%.0fx");
-            Tog("Long Range (x5)", Game::T_RANGE);
-            EndPanel();
-        });
-}
-
-inline void PageEnemy(float avail) {
-    Game::Cfg& c = Game::C();
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("ENEMY CONTROL", w);
-            Tog("One-Hit Kill", Game::T_E_ONEHIT);
-            Tog("Pacify (can't see/shoot/hear)", Game::T_E_PACIFY);
-            Tog("Slow Enemies", Game::T_E_SLOW);
-            SliderRow("Enemy speed x", &c.enemySpeed, 0.f, 2.f, "%.2fx");
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("ACTIONS", w);
-            ActBtn("Kill All Enemies", Game::A_KILLALL);
-            ActBtn("Complete Objective", Game::A_WIN);
-            Note("Complete = set enemies-left to 0");
-            EndPanel();
-            BeginPanel("SIZE", w);
-            Tog("Resize Enemies", Game::T_E_SCALE);
-            SliderRow("Scale", &c.enemyScale, 0.1f, 4.f, "%.2fx");
-            EndPanel();
-        });
-}
-
-inline void PageFun(float avail) {
-    Game::Cfg& c = Game::C();
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("SPIN", w);
-            Tog("Spin Around", Game::T_SPIN);
-            SliderRow("Deg / sec", &c.spinDps, 30.f, 2880.f, "%.0f");
-            ImGui::Checkbox("Reverse direction", &c.spinReverse);
-            EndPanel();
-            BeginPanel("DRUNK CAM", w);
-            Tog("Wobble View", Game::T_WOBBLE);
-            SliderRow("Amount", &c.wobbleAmp, 1.f, 45.f, "%.0f deg");
-            SliderRow("Speed", &c.wobbleFreq, 0.1f, 4.f, "%.1f Hz");
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("TIME", w);
-            Tog("Game Speed", Game::T_GAMESPEED);
-            SliderRow("Time scale", &c.gameSpeed, 0.05f, 5.f, "%.2fx");
-            if (ImGui::Button("Slow-mo", ImVec2(0, 30))) { c.gameSpeed = 0.3f; c.t[Game::T_GAMESPEED] = true; }
-            ImGui::SameLine();
-            if (ImGui::Button("Normal", ImVec2(0, 30))) { c.gameSpeed = 1.f; }
-            ImGui::SameLine();
-            if (ImGui::Button("Fast", ImVec2(0, 30))) { c.gameSpeed = 2.5f; c.t[Game::T_GAMESPEED] = true; }
-            EndPanel();
-            BeginPanel("GRAVITY", w);
-            Tog("Custom Gravity", Game::T_GRAV);
-            SliderRow("Gravity Y", &c.gravY, -30.f, 20.f, "%.1f");
-            if (ImGui::Button("Moon", ImVec2(0, 30))) { c.gravY = -1.6f; c.t[Game::T_GRAV] = true; }
-            ImGui::SameLine();
-            if (ImGui::Button("Zero-G", ImVec2(0, 30))) { c.gravY = 0.f; c.t[Game::T_GRAV] = true; }
-            ImGui::SameLine();
-            if (ImGui::Button("Heavy", ImVec2(0, 30))) { c.gravY = -30.f; c.t[Game::T_GRAV] = true; }
-            EndPanel();
-        });
-}
-
-inline void PageItems(float avail) {
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("INVENTORY", w);
-            Tog("Infinite Health Packs / Grenades / Spins", Game::T_PACKS);
-            ActBtn("+100,000 Coins / Score", Game::A_COINS);
-            Note("Adds to Data_Store.totalScore");
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("WEAPON SHOP", w);
-            ActBtn("Unlock All Weapons", Game::A_UNLOCK);
-            ActBtn("Make All Weapons Free", Game::A_FREEPRICE);
-            EndPanel();
-        });
-}
-
-inline void PageEsp(float avail) {
-    Game::Cfg& c = Game::C();
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("ESP", w);
-            Tog("Enable ESP", Game::T_ESP);
-            ImGui::Checkbox("Box", &c.espBox);
-            ImGui::Checkbox("Snaplines", &c.espLine);
-            ImGui::Checkbox("Health Bar", &c.espHp);
-            ImGui::Checkbox("Distance", &c.espDist);
-            ImGui::Checkbox("Name Tag", &c.espName);
-            ImGui::Checkbox("Item ESP (health / ammo / weapons)", &c.espItems);
-            SliderRow("Max distance", &c.espMaxDist, 10.f, 300.f, "%.0f m");
-            ImGui::TextColored(Game::R().mW2S ? kStatus : kMuted, "%s",
-                               Game::R().mW2S ? "World-to-screen: OK" : "World-to-screen: waiting for game...");
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("COLORS", w);
-            ColorRow("Enemy", c.espCol);
-            ColorRow("Items", c.itemCol);
-            ColorRow("Aim FOV circle", c.aimCol);
-            EndPanel();
-            BeginPanel("RADAR", w);
-            Tog("Enable Radar", Game::T_RADAR);
-            SliderRow("Size", &c.radarSize, 70.f, 220.f, "%.0f px");
-            SliderRow("Range", &c.radarRange, 10.f, 150.f, "%.0f m");
-            EndPanel();
-        });
-}
-
-inline void PageAim(float avail) {
-    Game::Cfg& c = Game::C();
-    static const char* modes[] = {"Always", "While firing", "While aiming (ADS)"};
-    static const char* bones[] = {"Head", "Chest", "Body"};
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("AIMBOT", w);
-            Tog("Enable Aimbot", Game::T_AIM);
-            ComboRow("Active", &c.aimMode, modes, 3);
-            ComboRow("Target", &c.aimBone, bones, 3);
-            SliderRow("FOV", &c.aimFov, 1.f, 60.f, "%.0f deg");
-            SliderRow("Smooth", &c.aimSmooth, 1.f, 40.f, "%.0f");
-            SliderRow("Max distance", &c.aimMaxDist, 10.f, 300.f, "%.0f m");
-            SliderRow("Height offset", &c.aimYOff, -1.f, 1.f, "%.2f m");
-            ImGui::Checkbox("Invert pitch (if it aims up/down wrong)", &c.invertPitch);
-            ImGui::Checkbox("Draw FOV circle", &c.aimDraw);
-            ImGui::Checkbox("Line to locked target", &c.aimLine);
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("SILENT AIM", w);
-            Tog("Enable Silent Aim", Game::T_SILENT_AIM);
-            SliderRow("FOV", &c.silentFov, 1.f, 80.f, "%.0f deg");
-            SliderRow("Hit chance", &c.silentChance, 5.f, 100.f, "%.0f %%");
-            Note("Camera does not move. Every shot is also applied to the best enemy inside the FOV. Does not check walls.");
-            EndPanel();
-            BeginPanel("KILL AURA", w);
-            Tog("Enable Kill Aura", Game::T_AURA);
-            SliderRow("Radius", &c.auraRadius, 2.f, 60.f, "%.0f m");
-            SliderRow("Damage / sec", &c.auraDps, 10.f, 2000.f, "%.0f");
-            EndPanel();
-        });
-}
-
-inline void PageView(float avail) {
-    Game::Cfg& c = Game::C();
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel("THIRD PERSON", w);
-            Tog("Third Person View", Game::T_TP);
-            SliderRow("Distance", &c.tpDist, 1.f, 15.f, "%.1f m");
-            SliderRow("Side offset", &c.tpSide, -2.f, 2.f, "%.2f");
-            SliderRow("Height offset", &c.tpHeight, -1.f, 2.f, "%.2f");
-            Note("Uses the game's own third-person camera. Switch it off to go back to first person.");
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("FIELD OF VIEW", w);
-            Tog("FOV Changer", Game::T_FOV);
-            SliderRow("FOV", &c.fovVal, 40.f, 140.f, "%.0f deg");
-            if (ImGui::Button("60", ImVec2(0, 30))) { c.fovVal = 60.f; }
-            ImGui::SameLine();
-            if (ImGui::Button("90", ImVec2(0, 30))) { c.fovVal = 90.f; }
-            ImGui::SameLine();
-            if (ImGui::Button("120", ImVec2(0, 30))) { c.fovVal = 120.f; }
-            Note("While on, it overrides the zoom FOV when aiming down sights.");
-            EndPanel();
-        });
-}
-
 inline void PageSettings(float avail) {
     State& s = S();
     TwoCols(avail,
         [&](float w) {
             BeginPanel("SETTINGS", w);
-            ImGui::Checkbox("Show Top Pill", &s.showPill);
-            ImGui::Checkbox("Save Config On Exit", &s.saveOnExit);
+            Check("Show Top Pill", &s.showPill);
+            Check("Save Config On Exit", &s.saveOnExit);
             SliderRow("Menu Opacity", &s.menuAlpha, 0.4f, 1.f, "%.2f");
-            ImGui::PushID("uiscale");
-            ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.52f);
-            ImGui::SliderFloat("##s", &s.uiPending, 0.5f, 1.3f, "%.2fx");
-            if (ImGui::IsItemDeactivatedAfterEdit()) s.uiScale = s.uiPending;
-            ImGui::SameLine(); ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted("UI Size");
-            ImGui::PopID();
-            ImGui::Separator();
-            ImGui::Checkbox("Remove Ads", &s.removeAds);
-            ImGui::TextColored(s.removeAds && AdKill::g_status == 3 ? kStatus : kMuted, "%s", AdKill::StatusText());
-            if (ImGui::Button("Hide Menu", ImVec2(-1, 34))) s.open = false;
+            if (ActionButton("Hide Menu", ImVec2(-1, U(34.f)))) s.open = false;
             EndPanel();
         },
         [&](float w) {
@@ -1490,7 +527,7 @@ inline void PageSettings(float avail) {
         });
 }
 
-// ---------------- top-center pill: [avatar] • A • B  (tap = open/close menu) ----------------
+// ---------------- top-center pill: [avatar] . A . B  (tap = open/close menu) ----------------
 inline float DrawPill() {   // returns bottom y of pill
     State& s = S();
     ImGuiIO& io = ImGui::GetIO();
@@ -1507,9 +544,9 @@ inline float DrawPill() {   // returns bottom y of pill
     float tb = fmaxf(ImGui::CalcTextSize(b).x * cs, minW);
     float th = ImGui::CalcTextSize("0").y * cs;
 
-    const float h = 46.f, av = 32.f, pad = 8.f, gap = 22.f, dotW = 6.f, dotG = 10.f;
+    const float h = U(46.f), av = U(32.f), pad = U(8.f), gap = U(22.f), dotW = U(6.f), dotG = U(10.f);
     float w = pad + av + gap + dotW + dotG + ta + gap + dotW + dotG + tb + gap;
-    float y = g_safeTop + 6.f;
+    float y = g_safeTop + U(6.f);
 
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, y), ImGuiCond_Always, ImVec2(0.5f, 0.f));
     ImGui::SetNextWindowSize(ImVec2(w, h));
@@ -1524,42 +561,51 @@ inline float DrawPill() {   // returns bottom y of pill
 
     if (ImGui::InvisibleButton("##pillbtn", ImVec2(w, h))) s.open = !s.open;
     bool pressed = ImGui::IsItemActive();
+    float pr = Anim(ImGui::GetID("pr"), pressed ? 1.f : 0.f, 22.f);
+    float po = Anim(ImGui::GetID("po"), s.open ? 1.f : 0.f, 9.f);
+    float breath = 0.5f + 0.5f * sinf((float)ImGui::GetTime() * 2.4f);
 
     ImU32 acc = ImGui::GetColorU32(kAccent);
-    // body + border (glows when menu is open)
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
-                      pressed ? IM_COL32(26, 20, 48, 242) : IM_COL32(11, 10, 22, 238), h * 0.5f);
-    if (s.open)
-        dl->AddRect(ImVec2(p.x - 1, p.y - 1), ImVec2(p.x + w + 1, p.y + h + 1),
-                    IM_COL32(124, 77, 255, 70), h * 0.5f, 0, 3.f);
-    dl->AddRect(p, ImVec2(p.x + w, p.y + h), s.open ? acc : IM_COL32(124, 77, 255, 150), h * 0.5f, 0, 1.5f);
+    ImVec4 body = ImLerp(ImVec4(0.043f, 0.039f, 0.086f, 0.93f), ImVec4(0.102f, 0.078f, 0.188f, 0.95f), pr);
+    float inset = U(1.5f) * pr;     // pill squeezes slightly when pressed
+    ImVec2 q0(p.x + inset, p.y + inset), q1(p.x + w - inset, p.y + h - inset);
+    dl->AddRectFilled(q0, q1, ImGui::GetColorU32(body), h * 0.5f);
+    if (po > 0.01f) {               // soft pulsing glow while menu is open
+        dl->AddRect(ImVec2(q0.x - U(1.f), q0.y - U(1.f)), ImVec2(q1.x + U(1.f), q1.y + U(1.f)),
+                    IM_COL32(124, 77, 255, (int)((40.f + 50.f * breath) * po)), h * 0.5f, 0, U(5.f));
+        dl->AddRect(ImVec2(q0.x - U(1.f), q0.y - U(1.f)), ImVec2(q1.x + U(1.f), q1.y + U(1.f)),
+                    IM_COL32(124, 77, 255, (int)(70.f * po)), h * 0.5f, 0, U(3.f));
+    }
+    dl->AddRect(q0, q1, ImGui::GetColorU32(ImLerp(ImVec4(0.486f, 0.302f, 1.f, 0.59f), kAccent, po)),
+                h * 0.5f, 0, fmaxf(1.f, U(1.5f)));
 
     float cy = p.y + h * 0.5f;
     float x = p.x + pad;
 
     // avatar (KZ logo, rounded square)
-    ImVec2 a0(x, cy - av * 0.5f), a1(x + av, cy + av * 0.5f);
-    dl->AddRectFilled(a0, a1, IM_COL32(8, 6, 16, 255), 10.f);
+    float avs = av * (1.f + 0.06f * pr);
+    ImVec2 a0(x, cy - avs * 0.5f), a1(x + avs, cy + avs * 0.5f);
+    dl->AddRectFilled(a0, a1, IM_COL32(8, 6, 16, 255), U(10.f));
     if (g_logo) {
-        dl->AddImageRounded(g_logo, a0, a1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 10.f);
+        dl->AddImageRounded(g_logo, a0, a1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, U(10.f));
     } else {
         ImVec2 lc(x + av * 0.5f, cy);
-        dl->AddTriangleFilled(ImVec2(lc.x, lc.y - 10), ImVec2(lc.x - 9, lc.y + 8), ImVec2(lc.x + 9, lc.y + 8), acc);
+        dl->AddTriangleFilled(ImVec2(lc.x, lc.y - U(10.f)), ImVec2(lc.x - U(9.f), lc.y + U(8.f)), ImVec2(lc.x + U(9.f), lc.y + U(8.f)), acc);
     }
-    dl->AddRect(a0, a1, IM_COL32(124, 77, 255, 140), 10.f, 0, 1.2f);
+    dl->AddRect(a0, a1, IM_COL32(124, 77, 255, 140), U(10.f), 0, fmaxf(1.f, U(1.2f)));
     x += av + gap;
 
     ImU32 dotCol = IM_COL32(150, 110, 255, 255);
     ImU32 txtCol = IM_COL32(244, 244, 252, 255);
 
-    // • A
-    dl->AddCircleFilled(ImVec2(x + dotW * 0.5f, cy), 2.6f, dotCol, 12);
+    // . A
+    dl->AddCircleFilled(ImVec2(x + dotW * 0.5f, cy), U(2.6f), dotCol, 12);
     x += dotW + dotG;
     dl->AddText(font, fs * cs, ImVec2(x, cy - th * 0.5f), txtCol, a);
     x += ta + gap;
 
-    // • B
-    dl->AddCircleFilled(ImVec2(x + dotW * 0.5f, cy), 2.6f, dotCol, 12);
+    // . B
+    dl->AddCircleFilled(ImVec2(x + dotW * 0.5f, cy), U(2.6f), dotCol, 12);
     x += dotW + dotG;
     dl->AddText(font, fs * cs, ImVec2(x, cy - th * 0.5f), txtCol, b);
 
@@ -1569,22 +615,63 @@ inline float DrawPill() {   // returns bottom y of pill
 }
 
 // ---------------- main menu ----------------
+inline float  g_openT = 0.f;            // 0 = closed, 1 = open (animated)
+inline ImVec2 g_pos = ImVec2(0, 0);
+inline bool   g_posInit = false;
+inline int    g_lastTab = -1;
+inline bool   g_resetScroll = false;
+inline float  g_indIdx = 0.f;           // sliding tab highlight (in tab units)
+inline bool   g_indInit = false;
+
 inline void Draw() {
     ImGuiIO& io = ImGui::GetIO();
     State& s = S();
+    float dt = io.DeltaTime;
 
-    AdKill::Tick(s.removeAds);
-    Game::Tick();
+    g_sliderLockPrev = g_sliderLock;
+    g_sliderLock = false;
+    g_panelIdx = 0;
+
     float top = DrawPill();
-    top = (top > 0.f) ? top + 6.f : 10.f;
-    if (!s.open) return;
+    top = (top > 0.f) ? top + U(6.f) : U(10.f);
 
-    float mw = fminf(720.f, io.DisplaySize.x - 20.f);
-    float mh = fminf(430.f, io.DisplaySize.y - top - 10.f);
+    // open / close animation
+    float tgt = s.open ? 1.f : 0.f;
+    if (g_openT < tgt)      g_openT = fminf(tgt, g_openT + dt / 0.34f);
+    else if (g_openT > tgt) g_openT = fmaxf(tgt, g_openT - dt / 0.20f);
+    g_fast = s.open || g_openT > 0.001f || g_tabT < 1.f;
+    if (g_openT <= 0.001f) return;
+    float alpha = EaseOut(g_openT);
+    float eb = s.open ? EaseBack(g_openT) : EaseOut(g_openT);
+
+    // tab change animation
+    if (g_lastTab != s.tab) { g_lastTab = s.tab; g_tabT = 0.f; g_resetScroll = true; }
+    g_tabT = fminf(1.f, g_tabT + dt / 0.55f);
+
+    float mw = fminf(U(720.f), io.DisplaySize.x - U(20.f));
+    float mh = fminf(U(430.f), io.DisplaySize.y - top - U(10.f));
+
+    if (!g_posInit) { g_pos = ImVec2((io.DisplaySize.x - mw) * 0.5f, top); g_posInit = true; }
+    g_pos.x = ImClamp(g_pos.x, -mw + U(90.f), io.DisplaySize.x - U(90.f));
+    g_pos.y = ImClamp(g_pos.y, 0.f, io.DisplaySize.y - U(40.f));
+    ImVec2 drawPos(g_pos.x, g_pos.y - (1.f - eb) * U(26.f));
+
+    // soft purple glow behind the window
+    {
+        ImDrawList* bgd = ImGui::GetBackgroundDrawList();
+        for (int i = 0; i < 6; i++) {
+            float ex = U(3.f) * (float)(i + 1);
+            int al = (int)(14.f * (1.f - (float)i / 6.f) * alpha);
+            bgd->AddRectFilled(ImVec2(drawPos.x - ex, drawPos.y - ex), ImVec2(drawPos.x + mw + ex, drawPos.y + mh + ex),
+                               IM_COL32(100, 60, 255, al), U(16.f) + ex);
+        }
+    }
+
     ImGui::SetNextWindowSize(ImVec2(mw, mh), ImGuiCond_Always);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, top), ImGuiCond_FirstUseEver, ImVec2(0.5f, 0.f));
+    ImGui::SetNextWindowPos(drawPos, ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(s.menuAlpha);
 
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, ImMax(alpha, 0.02f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("##arss", nullptr,
         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -1594,83 +681,100 @@ inline void Draw() {
 
     ImVec2 wp = ImGui::GetWindowPos(), ws = ImGui::GetWindowSize();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    const float headerH = 58.f;
+    const float headerH = U(58.f);
 
-    // drag area
+    // drag area (whole header)
     ImGui::SetCursorPos(ImVec2(0, 0));
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##drag", ImVec2(ws.x, headerH));
-    if (ImGui::IsItemActive()) {
-        ImVec2 np(wp.x + io.MouseDelta.x, wp.y + io.MouseDelta.y);
-        np.x = ImClamp(np.x, -ws.x + 90.f, io.DisplaySize.x - 90.f);
-        np.y = ImClamp(np.y, 0.f, io.DisplaySize.y - 40.f);
-        ImGui::SetWindowPos(np);
-    }
+    if (ImGui::IsItemActive()) g_pos += io.MouseDelta;
 
     // logo + title
     {
-        ImVec2 a0(wp.x + 14, wp.y + 11), a1(wp.x + 50, wp.y + 47);
+        ImVec2 a0(wp.x + U(14.f), wp.y + U(11.f)), a1(wp.x + U(50.f), wp.y + U(47.f));
         if (g_logo) {
-            dl->AddImageRounded(g_logo, a0, a1, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 9.f);
+            dl->AddImageRounded(g_logo, a0, a1, ImVec2(0, 0), ImVec2(1, 1), Al(IM_COL32_WHITE), U(9.f));
         } else {
-            ImVec2 lc(wp.x + 32, wp.y + 29);
-            dl->AddTriangleFilled(ImVec2(lc.x, lc.y - 14), ImVec2(lc.x - 13, lc.y + 12), ImVec2(lc.x + 13, lc.y + 12),
+            ImVec2 lc(wp.x + U(32.f), wp.y + U(29.f));
+            dl->AddTriangleFilled(ImVec2(lc.x, lc.y - U(14.f)), ImVec2(lc.x - U(13.f), lc.y + U(12.f)), ImVec2(lc.x + U(13.f), lc.y + U(12.f)),
                                   ImGui::GetColorU32(ImVec4(0.42f, 0.28f, 0.85f, 1)));
         }
     }
-    ImGui::SetCursorPos(ImVec2(60, 11));
+    ImGui::SetCursorPos(ImVec2(U(60.f), U(11.f)));
     ImGui::SetWindowFontScale(1.15f);
     ImGui::TextUnformatted("Any ^-^");
     ImGui::SetWindowFontScale(0.72f);
-    ImGui::SetCursorPos(ImVec2(60, 35));
-    ImGui::TextColored(kMuted, "OFFLINE FPS TOOLKIT");
+    ImGui::SetCursorPos(ImVec2(U(60.f), U(35.f)));
+    ImGui::TextColored(kMuted, "CS2 ARSS RADAR");
     ImGui::SetWindowFontScale(1.0f);
 
     // Anti-OBS
-    ImGui::SetCursorPos(ImVec2(ws.x - 142, 20));
-    ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.92f, 1), "Anti-OBS");
-    ImGui::SetCursorPos(ImVec2(ws.x - 66, 18));
-    Switch("##antiobs", &s.antiOBS);
-    dl->AddLine(ImVec2(wp.x, wp.y + headerH), ImVec2(wp.x + ws.x, wp.y + headerH), IM_COL32(255, 255, 255, 18));
+    {
+        float swW = U(44.f), swH = U(22.f);
+        float swX = ws.x - swW - U(14.f);
+        float tw = ImGui::CalcTextSize("Anti-OBS").x;
+        ImGui::SetCursorPos(ImVec2(swX - U(8.f) - tw, (headerH - ImGui::GetTextLineHeight()) * 0.5f));
+        ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.92f, 1), "Anti-OBS");
+        ImGui::SetCursorPos(ImVec2(swX, (headerH - swH) * 0.5f));
+        Switch("##antiobs", &s.antiOBS);
+    }
 
-    // sidebar
-    const float sideW = 150.f, pad = 14.f;
-    ImGui::SetCursorPos(ImVec2(pad, headerH + 14));
-    ImGui::BeginChild("##side", ImVec2(sideW, ws.y - headerH - 28), false,
-                      ImGuiWindowFlags_NoBackground);
-    static const char* tabs[] = {"PLAYER", "WEAPON", "ENEMIES", "ESP / RADAR", "AIM", "VIEW / 3RD PERSON",
-                                 "FUN / WEIRD", "ITEMS & UNLOCK", "SETTINGS / MISC"};
-    const int nTabs = 9;
-    bool sideDrag = io.MouseDragMaxDistanceSqr[0] > 36.f;     // finger dragged -> scroll, do not switch tab
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseDragging(0, 6.f))
-        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-    for (int i = 0; i < nTabs; i++)
-        if (TabButton(tabs[i], s.tab == i, ImVec2(-1, 36)) && !sideDrag) s.tab = i;
+    // header line + moving shimmer
+    dl->AddLine(ImVec2(wp.x, wp.y + headerH), ImVec2(wp.x + ws.x, wp.y + headerH), Al(IM_COL32(255, 255, 255, 18)));
+    {
+        float segW = ws.x * 0.30f;
+        float sx = wp.x + (fmodf((float)ImGui::GetTime() * 0.40f, 1.3f) - 0.3f) * ws.x;
+        float x0 = fmaxf(sx, wp.x), x1 = fminf(sx + segW, wp.x + ws.x), xm = (sx + sx + segW) * 0.5f;
+        float y0 = wp.y + headerH - 1.f, y1 = wp.y + headerH + 1.f;
+        ImU32 tr = Al(IM_COL32(124, 77, 255, 0)), ac = Al(IM_COL32(150, 110, 255, 230));
+        if (xm > x0) dl->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(fminf(xm, x1), y1), tr, ac, ac, tr);
+        if (x1 > xm) dl->AddRectFilledMultiColor(ImVec2(fmaxf(xm, x0), y0), ImVec2(x1, y1), ac, tr, tr, ac);
+    }
+
+    // sidebar (touch-scroll + sliding highlight)
+    const float sideW = U(150.f), pad = U(14.f);
+    ImGui::SetCursorPos(ImVec2(pad, headerH + U(14.f)));
+    ImGui::BeginChild("##side", ImVec2(sideW, ws.y - headerH - U(28.f)), false,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    TouchScroll(g_scrSide);
+    {
+        const float bh = U(38.f);
+        ImVec2 org = ImGui::GetCursorScreenPos();
+        float sp = ImGui::GetStyle().ItemSpacing.y;
+        if (!g_indInit) { g_indIdx = (float)s.tab; g_indInit = true; }
+        g_indIdx += ((float)s.tab - g_indIdx) * (1.f - expf(-13.f * dt));
+        float y = org.y + g_indIdx * (bh + sp);
+        float wdt = ImGui::GetContentRegionAvail().x;
+        ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(org.x, y), ImVec2(org.x + wdt, y + bh),
+                                                  ImGui::GetColorU32(kAccent), U(10.f));
+    }
+    static const char* tabs[] = {"RADAR", "TRIGGER & BHOP", "HUD WIDGETS", "SETTINGS / MISC"};
+    for (int i = 0; i < 4; i++)
+        if (TabButton(tabs[i], s.tab == i, ImVec2(-1, U(38.f)))) s.tab = i;
+    ScrollIndicator(g_scrSide);
     ImGui::EndChild();
 
-    // content (touch-drag scroll)
-    ImGui::SetCursorPos(ImVec2(pad + sideW + 10, headerH + 14));
-    float cw = ws.x - (pad + sideW + 10) - pad;
-    ImGui::BeginChild("##content", ImVec2(cw, ws.y - headerH - 28), false, ImGuiWindowFlags_NoBackground);
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && !ImGui::IsAnyItemActive() &&
-        ImGui::IsMouseDragging(0, 6.f))
-        ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+    // content (drag anywhere to scroll, with inertia)
+    float cx0 = pad + sideW + U(10.f);
+    ImGui::SetCursorPos(ImVec2(cx0, headerH + U(14.f)));
+    float cw = ws.x - cx0 - pad;
+    ImGui::BeginChild("##content", ImVec2(cw, ws.y - headerH - U(28.f)), false,
+                      ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    TouchScroll(g_scrContent);
+    if (g_resetScroll) { ImGui::SetScrollY(0.f); g_scrContent.vel = 0.f; g_resetScroll = false; }
 
-    float avail = ImGui::GetContentRegionAvail().x - 6.f;
+    float avail = ImGui::GetContentRegionAvail().x - U(6.f);
     switch (s.tab) {
-        case 0: PagePlayer(avail);    break;
-        case 1: PageWeapon(avail);    break;
-        case 2: PageEnemy(avail);     break;
-        case 3: PageEsp(avail);       break;
-        case 4: PageAim(avail);       break;
-        case 5: PageView(avail);      break;
-        case 6: PageFun(avail);       break;
-        case 7: PageItems(avail);     break;
+        case 0: PageRadar(avail);     break;
+        case 1: PageTrigger(avail);   break;
+        case 2: PageHud(avail);       break;
         default: PageSettings(avail); break;
     }
-    ImGui::Dummy(ImVec2(0, 6));
+    ImGui::Dummy(ImVec2(0, U(10.f)));
+    ScrollIndicator(g_scrContent);
     ImGui::EndChild();
     ImGui::End();
+    ImGui::PopStyleVar();   // alpha
 }
 
 // touches outside any ImGui window pass through to the app
@@ -1981,12 +1085,12 @@ static const char *kLogoB64 =
     for (const char *path : fonts) {
         if (FILE *f = fopen(path, "rb")) {
             fclose(f);
-            font = io.Fonts->AddFontFromFileTTF(path, 15.0f * sc);
+            font = io.Fonts->AddFontFromFileTTF(path, 15.0f * sc * ArssMenu::kS);
             if (font) break;
         }
     }
     if (!font) {
-        ImFontConfig cfg; cfg.SizePixels = 15.0f * sc;
+        ImFontConfig cfg; cfg.SizePixels = 15.0f * sc * ArssMenu::kS;
         io.Fonts->AddFontDefault(&cfg);
     }
     io.FontGlobalScale = 1.0f / sc;
@@ -2014,13 +1118,12 @@ static const char *kLogoB64 =
 - (void)drawInMTKView:(MTKView *)view {
     ImGuiIO &io = ImGui::GetIO();
     CGFloat sc = view.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
-    float u = ArssMenu::S().uiScale; if (u < 0.4f) u = 0.4f;
-    io.DisplaySize = ImVec2(view.bounds.size.width / u, view.bounds.size.height / u);
-    io.DisplayFramebufferScale = ImVec2(sc * u, sc * u);
-    ArssMenu::g_safeTop = (float)view.safeAreaInsets.top / u;
+    io.DisplaySize = ImVec2(view.bounds.size.width, view.bounds.size.height);
+    io.DisplayFramebufferScale = ImVec2(sc, sc);
+    ArssMenu::g_safeTop = (float)view.safeAreaInsets.top;
 
-    // menu open: 60fps, only pill showing: 30fps (saves battery)
-    NSInteger want = (ArssMenu::S().open || ArssMenu::Game::NeedFast()) ? 60 : 30;
+    // animating / menu open: 60fps, only pill showing: 30fps (saves battery)
+    NSInteger want = ArssMenu::g_fast ? 60 : 30;
     if (view.preferredFramesPerSecond != want) view.preferredFramesPerSecond = want;
     io.DeltaTime = 1.0f / (float)want;
 
@@ -2045,8 +1148,7 @@ static const char *kLogoB64 =
     if (!t) return;
     CGPoint p = [t locationInView:self];
     ImGuiIO &io = ImGui::GetIO();
-    float u = ArssMenu::S().uiScale; if (u < 0.4f) u = 0.4f;
-    io.AddMousePosEvent((float)p.x / u, (float)p.y / u);
+    io.AddMousePosEvent((float)p.x, (float)p.y);
     if (phase == 1) io.AddMouseButtonEvent(0, true);
     if (phase == 2) {
         io.AddMouseButtonEvent(0, false);
@@ -2063,8 +1165,7 @@ static const char *kLogoB64 =
 @end
 @implementation ArssWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    float u = ArssMenu::S().uiScale; if (u < 0.4f) u = 0.4f;
-    if (!ArssMenu::HitTest((float)point.x / u, (float)point.y / u)) return nil;
+    if (!ArssMenu::HitTest((float)point.x, (float)point.y)) return nil;
     return [super hitTest:point withEvent:event];
 }
 @end
