@@ -8,6 +8,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch ImGui
+        run: git clone --depth=1 --branch v1.91.9 https://github.com/ocornut/imgui.git imgui
       - name: Install Theos
         run: |
           brew install make ldid
