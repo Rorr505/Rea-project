@@ -18,7 +18,13 @@
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
 #import <Foundation/Foundation.h>
-#import <substrate.h>
+// substrate is resolved at runtime (dlsym) so the dylib has no hard dependency on it:
+// sideloaded devices without CydiaSubstrate/ElleKit still launch the game, hooks are just skipped.
+typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+static void PesHookFunction(void *symbol, void *replace, void **result) {
+    static MSHookFunction_t fn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (fn) fn(symbol, replace, result);
+}
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <mach/mach.h>
@@ -1045,7 +1051,7 @@ static void InstallHooks()
     static bool done = false;
     if (done || !gImageBase) return;
     done = true;
-    #define HOOK(FA, HK, ORIG) MSHookFunction((void*)Addr(FA), (void*)HK, (void**)&ORIG)
+    #define HOOK(FA, HK, ORIG) PesHookFunction((void*)Addr(FA), (void*)HK, (void**)&ORIG)
     HOOK(FA_GetMaxSpeed,           Hook_GetMaxSpeed,           orig_GetMaxSpeed);
     HOOK(FA_SetStaminaGauge,       Hook_SetStaminaGauge,       orig_SetStaminaGauge);
     HOOK(FA_GetStaminaGauge,       Hook_GetStaminaGauge,       orig_GetStaminaGauge);
@@ -2512,7 +2518,7 @@ static void PesStartFallbackTimer() {
 __attribute__((constructor)) static void ArssInit() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         Pes::StartEngine();
-        PesStartFallbackTimer();
+        // PesStartFallbackTimer();  // disabled: scanning GObjects from the main thread races with the game thread and crashes on match load
         ArssStart(0);
     });
 }
