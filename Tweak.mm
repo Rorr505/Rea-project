@@ -2528,7 +2528,7 @@ static void PesStartFallbackTimer() {
 __attribute__((constructor)) static void ArssInit() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         Pes::StartEngine();
-        // PesStartFallbackTimer();  // disabled: scanning GObjects from the main thread races with the game thread and crashes on match load
+        PesStartFallbackTimer();   // main-thread tick: the only tick source when hooks are unavailable (no substrate / no JIT)
         ArssStart(0);
     });
 }
