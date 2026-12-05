@@ -22,7 +22,15 @@
 #endif
 // 1 = also tick from the main thread (needed when the FOV hook is off, but can race with the game thread)
 #ifndef PES_FALLBACK_TICK
-#define PES_FALLBACK_TICK 0
+#define PES_FALLBACK_TICK 1
+#endif
+// 1 = use Dobby (DobbyHook) for the inline hooks instead of substrate. Needs libdobby.a + dobby.h in the
+// project, and a device where code pages can be patched (jailbreak, TrollStore or JIT enabled).
+#ifndef PES_USE_DOBBY
+#define PES_USE_DOBBY 0
+#endif
+#if PES_USE_DOBBY
+#include "dobby.h"
 #endif
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_DEFINE_MATH_OPERATORS
@@ -37,6 +45,12 @@ typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
 static bool gSubstrateFound = false;   // MSHookFunction resolved at runtime
 static int  gHooksOK = 0, gHooksTried = 0;   // hooks whose trampoline was actually installed
 static void PesHookFunction(void *symbol, void *replace, void **result) {
+#if PES_USE_DOBBY
+    gSubstrateFound = true;                    // status row: a hook engine is available
+    gHooksTried++;
+    if (DobbyHook(symbol, (dobby_dummy_func_t)replace, (dobby_dummy_func_t *)result) == 0 && result && *result) gHooksOK++;
+    return;
+#endif
     static MSHookFunction_t fn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
     gSubstrateFound = (fn != nullptr);
     gHooksTried++;
@@ -1211,6 +1225,7 @@ static bool PatchPtr(uintptr_t slot, uintptr_t val)
 }
 
 static std::unordered_map<uintptr_t, bool> gVtSeen;   // only touched by the scan block
+static std::atomic<int> gVtTotal{0}, gVtMatch{0};     // diagnostics: vtables scanned / slots equal to ProcessEvent
 
 static int PatchProcessEventVtables()
 {
@@ -1227,9 +1242,15 @@ static int PatchProcessEventVtables()
         if (!SafeRead(o, &vt, sizeof(vt)) || !vt || (vt & 7)) continue;
         if (gVtSeen.find(vt) != gVtSeen.end()) continue;
         gVtSeen[vt] = true;
+        gVtTotal++;
         uintptr_t slot = vt + (uintptr_t)PE_VTABLE_IDX * sizeof(void*);
         uintptr_t cur = 0;
-        if (!SafeRead((void*)slot, &cur, sizeof(cur)) || cur != peAddr) continue;   // class overrides it: skip
+        if (!SafeRead((void*)slot, &cur, sizeof(cur))) continue;
+#if __has_feature(ptrauth_calls)
+        cur = (uintptr_t)ptrauth_strip((void*)cur, ptrauth_key_function_pointer);
+#endif
+        if (cur != peAddr) continue;   // class overrides it: skip
+        gVtMatch++;
         if (PatchPtr(slot, (uintptr_t)Hook_ProcessEvent)) patched++;
     }
     return patched;
@@ -1238,6 +1259,8 @@ static int PatchProcessEventVtables()
 static std::atomic<int>  gPEPatched{0};
 static std::atomic<bool> gPEScanning{false};
 inline int PEPatched() { return gPEPatched.load(); }
+inline int VtTotal() { return gVtTotal.load(); }
+inline int VtMatch() { return gVtMatch.load(); }
 
 // called from a main-thread timer: scans on a background queue, quickly at first, rarely once patched
 inline void PEHookRetry()
@@ -1916,6 +1939,7 @@ inline void PageSettings(float avail) {
             StatusLine("Substrate (MSHookFunction)", gSubstrateFound);
             StatusLine("Hooks installed", gHooksOK > 0 && gHooksOK == gHooksTried);
             StatusLine("ProcessEvent tick patched", Pes::PEPatched() > 0);
+            ImGui::TextColored(kMuted, "vtables %d / PE match %d / patched %d", Pes::VtTotal(), Pes::VtMatch(), Pes::PEPatched());
             StatusLine("Game tick running", Pes::HookTickAlive());
             StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
             StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
@@ -2622,7 +2646,7 @@ static const char *kLogoB64 =
     CGFloat sc = view.window.screen.nativeScale ?: UIScreen.mainScreen.nativeScale;
     io.DisplaySize = ImVec2(view.bounds.size.width, view.bounds.size.height);
     io.DisplayFramebufferScale = ImVec2(sc, sc);
-    ArssMenu::g_safeTop = (float)view.safeAreaInsets.top;
+    ArssMenu::g_safeTop = (float)fmax(view.safeAreaInsets.top, view.window.safeAreaInsets.top);
     static int sFrame = 0;
     if ((sFrame++ % 120) == 0) ArssMenu::g_gameScale = PesGameScale();   // game view pixels per point
 
@@ -2675,6 +2699,7 @@ static const char *kLogoB64 =
 @end
 
 static ArssWindow *gWindow = nil;
+static UITextField *gSecureField = nil;   // secure text field whose canvas hosts the overlay
 static void PesApplyCaptureState();
 
 // pixels-per-point of the game's own view: ProjectWorldLocationToScreen returns viewport pixels
@@ -2708,8 +2733,37 @@ static void ArssStart(int attempt) {
     gWindow.backgroundColor = UIColor.clearColor;
 
     UIViewController *vc = [UIViewController new];
-    vc.view = [[ArssView alloc] initWithFrame:gWindow.bounds];
-    vc.view.backgroundColor = UIColor.clearColor;
+    UIView *container = [[UIView alloc] initWithFrame:gWindow.bounds];
+    container.backgroundColor = UIColor.clearColor;
+    vc.view = container;
+    ArssView *menu = [[ArssView alloc] initWithFrame:container.bounds];
+    menu.backgroundColor = UIColor.clearColor;
+
+    // Content placed inside the private canvas of a secure UITextField is shown on the device
+    // but left out of screen recordings, AirPlay mirroring and screenshots.
+    UITextField *tf = [[UITextField alloc] initWithFrame:container.bounds];
+    tf.secureTextEntry = YES;
+    tf.backgroundColor = UIColor.clearColor;
+    tf.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [container addSubview:tf];
+    [tf layoutIfNeeded];
+    UIView *canvas = nil;
+    for (UIView *sv in tf.subviews) {
+        NSString *cn = NSStringFromClass(sv.class);
+        if ([cn containsString:@"CanvasView"] || [cn containsString:@"ContentView"]) { canvas = sv; break; }
+    }
+    if (!canvas) canvas = tf.subviews.firstObject;
+    if (canvas) {
+        canvas.userInteractionEnabled = YES;
+        canvas.backgroundColor = UIColor.clearColor;
+        menu.frame = canvas.bounds;
+        menu.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [canvas addSubview:menu];
+        gSecureField = tf;
+    } else {
+        [tf removeFromSuperview];            // structure not found on this iOS: show normally
+        [container addSubview:menu];
+    }
     gWindow.rootViewController = vc;
     gWindow.hidden = NO;
     PesApplyCaptureState();
@@ -2726,12 +2780,11 @@ static void PesStartFallbackTimer() {
     [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
 }
 
-// Screen recording / AirPlay mirroring set UIScreen.isCaptured; screenshots do not.
-// So hiding the overlay while captured gives a clean video but leaves screenshots untouched.
+// The overlay stays visible on the device; the checkbox only switches the secure canvas on/off.
 static void PesApplyCaptureState() {
-    if (!gWindow) return;
-    BOOL hide = gHideOnCapture && UIScreen.mainScreen.isCaptured;
-    if (gWindow.hidden != hide) gWindow.hidden = hide;
+    if (!gSecureField) return;
+    if (gSecureField.secureTextEntry != gHideOnCapture) gSecureField.secureTextEntry = gHideOnCapture;
+    if (gWindow && gWindow.hidden) gWindow.hidden = NO;
 }
 
 static void PesStartCaptureWatch() {
