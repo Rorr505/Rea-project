@@ -2334,7 +2334,7 @@ static const char *kLogoB64 =
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    io.ConfigInputTrickleEventQueue = false;   // no 1-frame delay between touch pos and press
+    io.ConfigInputTrickleEventQueue = true;    // MUST stay true: touch down/up and the 'pointer left' event arrive together, otherwise taps are dropped (only scrolling works)
 
     CGFloat sc = UIScreen.mainScreen.nativeScale;
     const char *fonts[] = {
