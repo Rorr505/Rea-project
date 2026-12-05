@@ -288,14 +288,18 @@ static inline void* SignFn(void* p)
 #endif
 }
 
+// The FA_* values are the SDK's NativeExecOffset numbers: exec thunks taking (Context, FFrame&, Result),
+// not plain C functions, and Addr() is also off by the dump's slide for them. Calling them directly
+// crashes the game, so this stays disabled; use CallNative() (UFunction + ProcessEvent) instead.
 template <typename T>
 static inline T GameFn(uint64_t dumpAddr)
 {
-    T f = nullptr;
-    if (!gImageBase) return f;
-    f = (T)SignFn((void*)Addr(dumpAddr));
-    return f;
+    (void)dumpAddr;
+    return (T)nullptr;
 }
+
+typedef void (*PE_t)(UObject*, void*, void*);
+static PE_t orig_PE = nullptr;
 
 // ------------------------------------------------------------
 //  Name pool / object array
@@ -442,8 +446,6 @@ static UObject* FindPlayerController()
         UObject* pawn = nullptr;
         if (!Rd(o, OFF_APlayerController_Pawn, pawn) || !IsValidObject(pawn)) continue;
         withPawn++;
-        void* mv = nullptr;
-        if (!Rd(pawn, OFF_ACharacter_CharMovement, mv) || !mv) continue;
         gDiagPCSeen = seen; gDiagPCPawn = withPawn;
         return o;
     }
@@ -452,26 +454,106 @@ static UObject* FindPlayerController()
 }
 
 // ------------------------------------------------------------
+//  Native UFunction calls. The FA_* numbers are NativeExecOffset values from the SDK (exec thunks),
+//  so they cannot be called as C functions. We find the UFunction object whose ExecFunction is that
+//  thunk and call it through the game's own ProcessEvent.
+// ------------------------------------------------------------
+static const uintptr_t OFF_UFunction_Exec = 0xD8;
+static std::mutex gFuncMutex;
+static std::unordered_map<uintptr_t, UObject*> gFuncByExec;    // runtime exec address -> UFunction
+static const uint64_t kNativeNeeded[] = { FA_Actor_SetLocation, FA_ProjectToScreen,
+                                          FA_MatchData_GetScore, FA_MatchData_SetHome, FA_MatchData_SetAway };
+static const int kNativeCount = (int)(sizeof(kNativeNeeded) / sizeof(kNativeNeeded[0]));
+
+static inline uintptr_t ExecAddr(uint64_t sdkAddr)      // SDK offset (0x1xxxxxxxx) -> runtime address
+{
+    return gImageBase + (uintptr_t)(sdkAddr - 0x100000000ULL);
+}
+
+static inline uintptr_t FnStrip(uintptr_t v)
+{
+#if __has_feature(ptrauth_calls)
+    return (uintptr_t)ptrauth_strip((void*)v, ptrauth_key_function_pointer);
+#else
+    return v;
+#endif
+}
+
+static int NativeResolved()
+{
+    std::lock_guard<std::mutex> lk(gFuncMutex);
+    return (int)gFuncByExec.size();
+}
+
+// one pass over all objects (scanner thread only)
+static void ScanUFunctions()
+{
+    if (!gObjects || !gImageBase) return;
+    std::unordered_map<uintptr_t, bool> want;
+    for (int k = 0; k < kNativeCount; k++) want[ExecAddr(kNativeNeeded[k])] = true;
+    std::unordered_map<void*, bool> isFn;
+    std::unordered_map<uintptr_t, UObject*> found;
+    std::string n;
+    for (int32_t i = 0; i < gObjects->NumElements && found.size() < want.size(); i++) {
+        FUObjectItem* it = ItemAt(i);
+        if (!it) continue;
+        FUObjectItem item;
+        if (!SafeRead(it, &item, sizeof(item)) || !item.Object || (item.Flags & kObjDeadMask)) continue;
+        UObject oh;
+        if (!ObjHdr(item.Object, oh) || !oh.ClassPrivate) continue;
+        auto f = isFn.find(oh.ClassPrivate);
+        bool fn;
+        if (f == isFn.end()) {
+            UObject ch;
+            fn = ObjHdr((UObject*)oh.ClassPrivate, ch) && ReadName(ch.NamePrivate.ComparisonIndex, n) && n == "Function";
+            isFn[oh.ClassPrivate] = fn;
+        } else fn = f->second;
+        if (!fn) continue;
+        uintptr_t ex = 0;
+        if (!SafeRead((const u8*)item.Object + OFF_UFunction_Exec, &ex, sizeof(ex))) continue;
+        ex = FnStrip(ex);
+        if (want.count(ex)) found[ex] = item.Object;
+    }
+    std::lock_guard<std::mutex> lk(gFuncMutex);
+    for (auto& kv : found) gFuncByExec[kv.first] = kv.second;
+}
+
+// Call a native UFunction on `self` with a zeroed parameter block. Game thread (inside ProcessEvent) only.
+static bool CallNative(UObject* self, uint64_t sdkAddr, void* params)
+{
+    if (!self || !orig_PE || !gImageBase) return false;
+    UObject* fn = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(gFuncMutex);
+        auto it = gFuncByExec.find(ExecAddr(sdkAddr));
+        if (it != gFuncByExec.end()) fn = it->second;
+    }
+    if (!fn || !IsValidObject(fn) || !IsValidObject(self)) return false;
+    orig_PE(self, fn, params);
+    return true;
+}
+
+// ------------------------------------------------------------
 //  Actor helpers (engine functions, so we do not depend on ComponentToWorld offsets)
 // ------------------------------------------------------------
 static FVector ActorLocation(UObject* actor)
 {
+    // AActor::RootComponent (+0x130) -> USceneComponent::RelativeLocation (+0x11C); read-only, no engine call
     FVector v = {0, 0, 0};
-    if (!actor) return v;
-    typedef FVector (*Fn)(void*);
-    Fn f = GameFn<Fn>(FA_Actor_GetLocation);
-    return f ? f(actor) : v;
+    UObject* root = nullptr;
+    if (!actor || !Rd(actor, 0x130, root) || !root) return v;
+    Rd(root, 0x11C, v);
+    return v;
 }
 
 static void ActorSetLocation(UObject* actor, FVector loc)
 {
     if (!actor) return;
-    typedef bool (*Fn)(void*, FVector, bool, void*, bool);
-    Fn f = GameFn<Fn>(FA_Actor_SetLocation);
-    if (!f) return;
-    u8 hit[0x100];
-    memset(hit, 0, sizeof(hit));
-    f(actor, loc, false, hit, true);
+    u8 pr[0xB0];
+    memset(pr, 0, sizeof(pr));
+    memcpy(pr, &loc, sizeof(FVector));      // NewLocation
+    pr[0x9C] = 1;                           // bTeleport
+    CallNative(actor, FA_Actor_SetLocation, pr);
 }
 
 static int ReadArray(UObject* owner, uintptr_t off, UObject** out, int max)
@@ -491,6 +573,42 @@ static int ReadArray(UObject* owner, uintptr_t off, UObject** out, int max)
 // ------------------------------------------------------------
 //  Object refresh (throttled, runs on the tick thread)
 // ------------------------------------------------------------
+// the real match actors: PlayerActorMobileHigh / PlayerActorMobile / PlayerActor and BallActor
+static void ScanMatchActors(double now)
+{
+    static double nextScan = 0;
+    if (now < nextScan || !gObjects) return;
+    nextScan = now + ((gCharCount > 0 && IsValidObject(gBall)) ? 3.0 : 1.5);
+    static std::unordered_map<void*, int> kind;       // class -> 0 other, 1 player actor, 2 ball actor
+    UObject* list[64];
+    int n = 0;
+    UObject* ball = nullptr;
+    std::string nm;
+    for (int32_t i = 0; i < gObjects->NumElements; i++) {
+        FUObjectItem* it = ItemAt(i);
+        if (!it) continue;
+        FUObjectItem item;
+        if (!SafeRead(it, &item, sizeof(item)) || !item.Object || (item.Flags & kObjDeadMask)) continue;
+        UObject oh;
+        if (!ObjHdr(item.Object, oh) || !oh.ClassPrivate || (oh.ObjectFlags & RF_ClassDefaultObj)) continue;
+        auto f = kind.find(oh.ClassPrivate);
+        int k = 0;
+        if (f == kind.end()) {
+            UObject ch;
+            if (ObjHdr((UObject*)oh.ClassPrivate, ch) && ReadName(ch.NamePrivate.ComparisonIndex, nm)) {
+                if (nm == "PlayerActorMobileHigh" || nm == "PlayerActorMobile" || nm == "PlayerActor") k = 1;
+                else if (nm == "BallActor") k = 2;
+            }
+            kind[oh.ClassPrivate] = k;
+        } else k = f->second;
+        if (k == 1 && n < 64) list[n++] = item.Object;
+        else if (k == 2 && !ball) ball = item.Object;
+    }
+    for (int i = 0; i < n; i++) gCharList[i] = list[i];
+    gCharCount = n;
+    gBall = ball;
+}
+
 static void RefreshObjects(double now)
 {
     if (!gObjects) return;
@@ -514,23 +632,12 @@ static void RefreshObjects(double now)
         if (now >= nextPC) { nextPC = now + 1.0; gPlayerCtrl = FindPlayerController(); }
     }
     UObject* pawn = nullptr;
-    if (gPlayerCtrl && Rd(gPlayerCtrl, OFF_APlayerController_Pawn, pawn) && IsValidObject(pawn))
-        gPlayerPawn = pawn;       // follows the player you currently control (PES switches players)
-    else
-        gPlayerPawn = nullptr;
-
-    if (!IsValidObject(gPlayableMgr)) {
-        gPlayableMgr = nullptr;
-        if (now >= nextInst) { nextInst = now + 1.0; gPlayableMgr = FindInstanceOfClass(gClsPlayableMgr); }
+    gPlayerPawn = nullptr;
+    if (gPlayerCtrl && Rd(gPlayerCtrl, OFF_APlayerController_Pawn, pawn) && IsValidObject(pawn)) {
+        std::string pn;   // only an ACharacter has the CharacterMovement the speed/jump cheats write to
+        if (ClassNameOf(pawn, pn) && pn.find("Character") != std::string::npos) gPlayerPawn = pawn;
     }
-    UObject* balls[4];
-    int nb = IsValidObject(gPlayableMgr) ? ReadArray(gPlayableMgr, OFF_PlayableCharMgr_Balls, balls, 4) : 0;
-    if (nb > 0) gBall = balls[0];
-    else if (!IsValidObject(gBall)) {
-        gBall = nullptr;
-        if (now >= nextInst) { nextInst = now + 1.0; gBall = FindInstanceOfClass(gClsBall); }
-    }
-    gCharCount = IsValidObject(gPlayableMgr) ? ReadArray(gPlayableMgr, OFF_PlayableCharMgr_Chars, gCharList, 64) : 0;
+    ScanMatchActors(now);
 }
 
 static UObject* MatchStore()
@@ -739,11 +846,11 @@ static void ApplyScoreNow()
 {
     UObject* store = MatchStore();
     if (!store) return;
-    typedef void (*SetInt)(void*, i32);
-    SetInt setHome = GameFn<SetInt>(FA_MatchData_SetHome);
-    SetInt setAway = GameFn<SetInt>(FA_MatchData_SetAway);
-    if (setHome) setHome(store, HomeScore());
-    if (setAway) setAway(store, AwayScore());
+    i32 ph[4] = {0, 0, 0, 0}, pa[4] = {0, 0, 0, 0};
+    ph[0] = HomeScore();
+    pa[0] = AwayScore();
+    CallNative(store, FA_MatchData_SetHome, ph);
+    CallNative(store, FA_MatchData_SetAway, pa);
 }
 
 static void EndMatchNow()
@@ -886,13 +993,11 @@ static std::mutex gEspMutex;
 
 static bool W2S(UObject* pc, FVector w, FVector2D& out)
 {
-    typedef bool (*Fn)(void*, FVector, FVector2D*, bool);
-    static Fn fn = nullptr;
-    if (!fn) fn = GameFn<Fn>(FA_ProjectToScreen);
-    if (!fn) return false;
-    FVector2D v = {0, 0};
-    if (!fn(pc, w, &v, false)) return false;
-    out = v;
+    u8 pr[0x20];
+    memset(pr, 0, sizeof(pr));
+    memcpy(pr, &w, sizeof(FVector));        // WorldLocation; bPlayerViewportRelative (0x14) stays false
+    if (!CallNative(pc, FA_ProjectToScreen, pr) || !pr[0x15]) return false;   // ReturnValue
+    memcpy(&out, pr + 0xC, sizeof(FVector2D));
     return true;
 }
 
@@ -901,8 +1006,8 @@ static void UpdateESP()
     EspItem tmp[64];
     int n = 0;
     bool want = gCfg.espBoxes || gCfg.espBall || gCfg.espInfo;
-    if (want && IsValidObject(gPlayerCtrl) && IsValidObject(gPlayerPawn)) {
-        FVector pp = ActorLocation(gPlayerPawn);
+    if (want && IsValidObject(gPlayerCtrl)) {
+        FVector pp = IsValidObject(gPlayerPawn) ? ActorLocation(gPlayerPawn) : (IsValidObject(gBall) ? ActorLocation(gBall) : FVector{0, 0, 0});
         if (gCfg.espBoxes || gCfg.espInfo) {
             for (int i = 0; i < gCharCount && n < 60; i++) {
                 UObject* ch = gCharList[i];
@@ -1125,12 +1230,9 @@ static void ApplyScoreLockNoHook()
     if (!gCfg.scoreLock || HookOn(3)) return;
     UObject* store = MatchStore();
     if (!store) return;
-    typedef void (*GetFn)(void*, i32*, i32*);
-    GetFn g = GameFn<GetFn>(FA_MatchData_GetScore);
-    if (!g) return;
-    i32 h = 0, a = 0;
-    g(store, &h, &a);
-    if (h != HomeScore() || a != AwayScore()) ApplyScoreNow();
+    i32 pr[4] = {0, 0, 0, 0};
+    if (!CallNative(store, FA_MatchData_GetScore, pr)) return;
+    if (pr[0] != HomeScore() || pr[1] != AwayScore()) ApplyScoreNow();
 }
 
 static float gSlomoApplied = 1.0f;
@@ -1202,6 +1304,9 @@ inline void ScannerTick()
     if (now - t0 < 10.0 || !gObjects || !gNames) return;
     static std::atomic<bool> busy{false};
     if (busy.exchange(true)) return;
+    static int fnTries = 0;
+    static double nextFn = 0;
+    if (NativeResolved() < kNativeCount && fnTries < 6 && now >= nextFn) { nextFn = now + 8.0; fnTries++; ScanUFunctions(); }
     RefreshObjects(now);
     busy.store(false);
 }
@@ -1237,9 +1342,6 @@ static void InstallHooks()
 //  Tick source without code patching: UObject::ProcessEvent is virtual, so we replace its
 //  slot in the vtables (data pages, not code). Works on sideloaded devices without JIT/substrate.
 // ------------------------------------------------------------
-typedef void (*PE_t)(UObject*, void*, void*);
-static PE_t orig_PE = nullptr;
-
 static void Hook_ProcessEvent(UObject* self, void* fn, void* params)
 {
     GameThreadTick();
@@ -1348,6 +1450,8 @@ inline int  DiagPCSeen() { return gDiagPCSeen.load(); }
 inline int  DiagPCPawn() { return gDiagPCPawn.load(); }
 inline bool HasMgr()     { return gPlayableMgr != nullptr; }
 inline int  CharCount()  { return (int)gCharCount; }
+inline int  NativeDone() { return NativeResolved(); }
+inline int  NativeTotal(){ return kNativeCount; }
 
 // called from a main-thread timer: scans on a background queue, quickly at first, rarely once patched
 inline void PEHookRetry()
@@ -2029,7 +2133,7 @@ inline void PageSettings(float avail) {
             ImGui::TextColored(kMuted, "vtables %d / PE match %d / patched %d / idx 0x%x", Pes::VtTotal(), Pes::VtMatch(), Pes::PEPatched(), Pes::PEIdx());
             ImGui::TextColored(kMuted, "base %llx PE %llx slot %llx", Pes::ImgBase(), Pes::DiagPE(), Pes::DiagSlot());
             ImGui::TextColored(kMuted, "base ok %d / ticks %d / classes %d / ctrl %d", (int)Pes::BaseOK(), Pes::TickCount(), Pes::ClsBits(), (int)Pes::HasCtrl());
-            ImGui::TextColored(kMuted, "mgr %d / chars %d / ball %d / PC %d (pawn %d)", (int)Pes::HasMgr(), Pes::CharCount(), (int)Pes::HasBall(), Pes::DiagPCSeen(), Pes::DiagPCPawn());
+            ImGui::TextColored(kMuted, "actors %d / ball %d / natives %d of %d / PC %d (pawn %d)", Pes::CharCount(), (int)Pes::HasBall(), Pes::NativeDone(), Pes::NativeTotal(), Pes::DiagPCSeen(), Pes::DiagPCPawn());
             StatusLine("Game tick running", Pes::HookTickAlive());
             StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
             StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
