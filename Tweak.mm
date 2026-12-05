@@ -1,22 +1,1088 @@
 // ============================================================
-//  Tweak.mm  -  ONE-FILE ImGui (Metal) menu for iOS dylib
-//  - Rounded purple UI (RADAR / TRIGGER & BHOP / HUD / SETTINGS)
-//  - Top-center pill: [avatar] . A . B  + tap to open/close menu
-//  - UI scaled to 70%, smooth animations, touch-drag scrolling
-//  UI only. Set the counter from your own code:
-//      ArssMenu::S().countA = 16;  ArssMenu::S().countB = 0;
+//  M.mm  -  PES 11.2.0 trainer, ONE-FILE (engine + ImGui Metal menu)
+//  Game: eFootball PES Mobile (jp.konami.pesactionmobile1) 11.2.0, UE 4.26
+//  Addresses / offsets come from the MobileDumper-7 dump (see README).
+//
+//  Sections
+//    1. Pes::   engine layer  - UE types, memory, hooks, cheat logic, ESP data
+//    2. ArssMenu:: UI layer   - ImGui (Metal) menu, ESP overlay, language (EN/TH)
+//    3. ObjC    - Metal view, overlay window, constructor
+//
+//  Build: Theos, ARCHS = arm64 arm64e, link UIKit MetalKit Foundation,
+//         needs Dear ImGui (imgui.cpp/draw/tables/widgets + imgui_impl_metal.mm)
+//         and libsubstrate (MSHookFunction).
 // ============================================================
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
+#import <Foundation/Foundation.h>
+#import <substrate.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach/mach.h>
+
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+#include <stddef.h>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include <unordered_map>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
+
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_metal.h"
+
+// defined near the bottom (needs the overlay window): pixel -> point scale of the game view
+static float PesGameScale();
+
+// ============================================================
+//  1. ENGINE LAYER  (namespace Pes)
+// ============================================================
+namespace Pes {
+
+typedef int32_t i32;
+typedef uint8_t u8;
+
+struct FVector   { float X, Y, Z; };
+struct FVector2D { float X, Y; };
+struct FName     { int32_t ComparisonIndex; int32_t Number; };
+struct TArray    { void* Data; int32_t Num; int32_t Max; };
+
+// UObject: vtable 0x00 / flags 0x08 / index 0x0C / class 0x10 / name 0x18 / outer 0x20
+struct UObject {
+    void*     vtable;
+    uint32_t  ObjectFlags;
+    uint32_t  InternalIndex;
+    void*     ClassPrivate;
+    FName     NamePrivate;
+    UObject*  OuterPrivate;
+};
+
+struct FUObjectItem {
+    UObject* Object;
+    uint32_t Flags;
+    uint32_t ClusterRootIndex;
+    uint32_t SerialNumber;
+};
+
+// MobileDumper-7: Objects +0x10, MaxElements +0x20, NumElements +0x24, MaxChunks +0x28, NumChunks +0x2C
+struct FUObjectArray {
+    u8             pad0[0x10];
+    FUObjectItem** Objects;
+    u8             pad1[0x08];
+    i32            MaxElements;
+    i32            NumElements;
+    i32            MaxChunks;
+    i32            NumChunks;
+};
+
+struct FNameEntry { uint16_t Header; };
+struct FNamePool  { u8 pad[0xD0]; FNameEntry** Blocks; };
+
+// ---- instance offsets (ClassesInfo.json) - only the ones that are used ----
+enum : uint32_t {
+    OFF_AActor_CustomTimeDilation = 0x98,
+    OFF_PawnMove_PawnOwner        = 0x130,   // UPawnMovementComponent::PawnOwner
+    OFF_APlayerController_Pawn    = 0x2A0,   // AcknowledgedPawn
+    OFF_APlayerController_Cheat   = 0x338,   // CheatManager
+    OFF_ACharacter_CharMovement   = 0x288,
+    OFF_ACharacter_JumpMaxCount   = 0x344,
+    OFF_MoveComp_GravityScale     = 0x150,
+    OFF_MoveComp_JumpZVelocity    = 0x158,
+    OFF_WorldSettings_TimeDilation= 0x2E8,
+    OFF_PlayableCharMgr_Chars     = 0x38,
+    OFF_PlayableCharMgr_Balls     = 0x48,
+};
+
+// ---- function addresses (dump virtual addresses, image header at dump time = 0x1000F8000) ----
+enum : uint64_t {
+    IMAGE_TEXT_BASE        = 0x1000F8000ULL,
+    GOBJECTS_ADDR          = 0x107A48340ULL,
+    GNAMES_ADDR            = 0x107430540ULL,
+
+    FA_GetMaxSpeed         = 0x103551790,  // UMovementComponent::GetMaxSpeed() const
+    FA_GetStaminaGauge     = 0x10159136C,  // UUEMenuPlayEnvSettings::GetStaminaGauge(int32&, bool)
+    FA_SetStaminaGauge     = 0x1015912E4,  // UUEMenuPlayEnvSettings::SetStaminaGauge(bool)
+    FA_GameScore_Get       = 0x1003B1C64,  // UPKR_GameScoreManager::GetGameScore() const
+    FA_GameScore_GetRate   = 0x1003B1B14,  // UPKR_GameScoreManager::GetGameScoreRate()
+    FA_MatchData_GetScore  = 0x1015EF244,  // UMatchDataStore::GetMatchScore(int32&, int32&)
+    FA_MatchData_SetHome   = 0x1015EF3B4,  // UMatchDataStore::SetHomeScore(int32)
+    FA_MatchData_SetAway   = 0x1015EF334,  // UMatchDataStore::SetAwayScore(int32)
+    FA_MatchData_SetPhase  = 0x1015EF6CC,  // UMatchDataStore::SetMatchPhase(EEMatchPhase)
+    FA_World_GetWorldSettings = 0x1035EA920, // UWorld::K2_GetWorldSettings()
+    FA_GetFOVAngle         = 0x1034A893C,  // APlayerCameraManager::GetFOVAngle() const
+    FA_QTE_GetResult       = 0x1003AEC60,
+    FA_QTE_GetRate         = 0x1003AEBD0,
+    FA_QTE_GetLastResult   = 0x1003AEAF0,
+    FA_QTE_GetLastRate     = 0x1003AEABC,
+    FA_EnableCheats        = 0x10354B82C,  // APlayerController::EnableCheats()
+    FA_Cheat_Slomo         = 0x1033E5A68,  // UCheatManager::Slomo(float)
+    FA_Cheat_God           = 0x1033E5AF0,
+    FA_Cheat_Fly           = 0x1033E5B44,
+    FA_Cheat_Ghost         = 0x1033E5B0C,
+    FA_Cheat_PlayersOnly   = 0x1033E57E8,
+    FA_PesCheat_AddCoin    = 0x10152FF3C,  // UPesCheatManager::DebugAddCoin(int32,int32,int32)
+    FA_PesCheat_MatchResult= 0x10152EC68,  // UPesCheatManager::SetEvCompeMatchResult(int32 x4)
+    FA_Actor_GetLocation   = 0x103596CCC,  // AActor::K2_GetActorLocation()
+    FA_Actor_SetLocation   = 0x103596B20,  // AActor::K2_SetActorLocation(FVector,bool,FHitResult&,bool)
+    FA_ProjectToScreen     = 0x10354A5E4,  // APlayerController::ProjectWorldLocationToScreen
+    FA_UEMenu_SetRadar     = 0x10159173C,  // UUEMenuPlayEnvSettings::SetRadarDisp(bool)
+};
+
+static const uint8_t  QTE_RESULT_JUST    = 2;    // EEPKR_QTEResult: Fail=0 Success=1 Just=2
+static const uint8_t  MATCH_PHASE_END    = 10;   // EEMatchPhase: ... SecondHalf=3 End=10
+static const uint32_t kObjDeadMask       = (1u << 28) | (1u << 29);  // Unreachable | PendingKill
+static const uint32_t RF_ClassDefaultObj = 0x10;
+// UE units are centimetres. Character actor origin = capsule centre.
+static const float    kCapsuleHalf       = 90.0f;
+static const float    kBallFootZ         = -78.0f;  // ball centre relative to the character origin
+
+// ------------------------------------------------------------
+//  Config
+// ------------------------------------------------------------
+struct Cfg {
+    bool  infiniteStamina = false;
+    bool  speedBoost      = false;  float speedMul = 2.0f;
+    bool  lowGravity      = false;
+    bool  jumpBoost       = false;
+    bool  ballMagnet      = false;
+    bool  followBall      = false;
+    bool  scoreLock       = false;  float homeScore = 99.0f, awayScore = 0.0f;
+    bool  timeControl     = false;  float timeScale = 1.0f;
+    bool  wideFov         = false;  float fov = 120.0f;
+    bool  qtePerfect      = false;
+    bool  freezeOthers    = false;  // every player except the one you control (no team info)
+    bool  slowOthers      = false;
+    bool  espBoxes        = false;
+    bool  espBall         = false;
+    bool  espInfo         = false;
+    float espScaleAdj     = 1.0f;   // manual calibration of the projected coordinates
+    bool  radar           = false;
+    bool  god = false, fly = false, ghost = false, playersOnly = false;
+};
+static Cfg gCfg;
+
+inline int HomeScore() { return (int)(gCfg.homeScore + 0.5f); }
+inline int AwayScore() { return (int)(gCfg.awayScore + 0.5f); }
+
+// ------------------------------------------------------------
+//  Runtime state
+// ------------------------------------------------------------
+static uintptr_t      gImageBase = 0;
+static FUObjectArray* gObjects   = nullptr;
+static FNamePool*     gNames     = nullptr;
+
+static UObject* gClsBall = nullptr;        // DBBall
+static UObject* gClsMatchData = nullptr;   // MatchDataStore
+static UObject* gClsPlayableMgr = nullptr; // PKR_PlayableCharacterManager
+static UObject* gClsEnvSettings = nullptr; // UEMenuPlayEnvSettings
+
+static UObject* gPlayerCtrl  = nullptr;
+static UObject* gPlayerPawn  = nullptr;
+static UObject* gBall        = nullptr;
+static UObject* gPlayableMgr = nullptr;
+static UObject* gMatchStore  = nullptr;
+static UObject* gWorldSettings = nullptr;
+
+static UObject* gCharList[64];
+static int      gCharCount = 0;
+
+static std::atomic<double> gLastHookTick{0.0};
+static std::atomic<bool>   gTickBusy{false};
+
+static inline double NowSec()
+{
+    using namespace std::chrono;
+    return duration_cast<duration<double>>(steady_clock::now().time_since_epoch()).count();
+}
+
+// ------------------------------------------------------------
+//  Safe memory + function helpers
+// ------------------------------------------------------------
+static inline bool SafeRead(const void* src, void* dst, size_t n)
+{
+    vm_size_t got = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(), (vm_address_t)src, (vm_size_t)n,
+                                         (vm_address_t)dst, &got);
+    return kr == KERN_SUCCESS && got == n;
+}
+
+template <typename T>
+static inline bool Rd(const void* base, uintptr_t off, T& out)
+{
+    return SafeRead((const u8*)base + off, &out, sizeof(T));
+}
+
+static inline uintptr_t Addr(uint64_t dumpAddr)
+{
+    return gImageBase + (uintptr_t)(dumpAddr - IMAGE_TEXT_BASE);
+}
+
+static inline void* SignFn(void* p)
+{
+#if __has_feature(ptrauth_calls)
+    return ptrauth_sign_unauthenticated(p, ptrauth_key_function_pointer, 0);
+#else
+    return p;
+#endif
+}
+
+template <typename T>
+static inline T GameFn(uint64_t dumpAddr)
+{
+    T f = nullptr;
+    if (!gImageBase) return f;
+    f = (T)SignFn((void*)Addr(dumpAddr));
+    return f;
+}
+
+// ------------------------------------------------------------
+//  Name pool / object array
+// ------------------------------------------------------------
+static bool ReadName(int32_t idx, std::string& out)
+{
+    if (!gNames || idx < 0) return false;
+    int32_t block = idx >> 16;
+    int32_t off   = idx & 0xFFFF;
+    if (!gNames->Blocks || block > 4095) return false;
+    FNameEntry* base = gNames->Blocks[block];
+    if (!base) return false;
+    u8* e = (u8*)base + (size_t)off * 2;
+    uint16_t h = *(uint16_t*)e;
+    bool wide = (h & 1) != 0;
+    int  len  = h >> 6;
+    if (len <= 0 || len > 512) return false;
+    out.clear();
+    if (wide) {
+        uint16_t* s = (uint16_t*)(e + 2);
+        for (int i = 0; i < len; i++) out.push_back(s[i] < 0x80 ? (char)s[i] : '?');
+    } else {
+        out.assign((const char*)(e + 2), (size_t)len);
+    }
+    return true;
+}
+
+static FUObjectItem* ItemAt(int32_t index)
+{
+    if (!gObjects || index < 0 || index >= gObjects->NumElements) return nullptr;
+    int32_t chunk  = index >> 16;
+    int32_t within = index & 0xFFFF;
+    if (!gObjects->Objects || chunk >= gObjects->NumChunks) return nullptr;
+    FUObjectItem* items = gObjects->Objects[chunk];
+    return items ? &items[within] : nullptr;
+}
+
+static bool IsValidObject(UObject* o)
+{
+    if (!o) return false;
+    uintptr_t p = (uintptr_t)o;
+    if (p < 0x10000 || p > 0x00007FFFFFFFFFFFULL || (p & 7)) return false;
+    uint32_t idx = 0;
+    if (!Rd(o, offsetof(UObject, InternalIndex), idx)) return false;
+    FUObjectItem* it = ItemAt((int32_t)idx);
+    return it && it->Object == o && !(it->Flags & kObjDeadMask);
+}
+
+static bool EndsWith(const std::string& s, const char* suf)
+{
+    size_t n = strlen(suf);
+    return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+}
+
+static bool ClassNameOf(UObject* o, std::string& out)
+{
+    UObject* c = o ? (UObject*)o->ClassPrivate : nullptr;
+    return c && ReadName(c->NamePrivate.ComparisonIndex, out);
+}
+
+// One pass over GObjects resolves every missing class (a full scan is expensive).
+struct ClassTarget { const char* name; UObject** slot; UObject* suffixHit; };
+
+static void ResolveClasses(ClassTarget* t, int n)
+{
+    if (!gObjects) return;
+    int missing = 0;
+    for (int k = 0; k < n; k++) if (!*t[k].slot) missing++;
+    if (!missing) return;
+    std::string nm, cn;
+    for (int32_t i = 0; i < gObjects->NumElements && missing > 0; i++) {
+        FUObjectItem* it = ItemAt(i);
+        if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
+        UObject* o = it->Object;
+        if (!ReadName(o->NamePrivate.ComparisonIndex, nm)) continue;
+        bool any = false;
+        for (int k = 0; k < n; k++) if (!*t[k].slot && EndsWith(nm, t[k].name)) { any = true; break; }
+        if (!any) continue;
+        if (!ClassNameOf(o, cn) || cn != "Class") continue;
+        for (int k = 0; k < n; k++) {
+            if (*t[k].slot || !EndsWith(nm, t[k].name)) continue;
+            if (nm == t[k].name) { *t[k].slot = o; missing--; }
+            else if (!t[k].suffixHit) t[k].suffixHit = o;
+        }
+    }
+    for (int k = 0; k < n; k++) if (!*t[k].slot && t[k].suffixHit) *t[k].slot = t[k].suffixHit;
+}
+
+static UObject* FindInstanceOfClass(UObject* cls)
+{
+    if (!cls || !gObjects) return nullptr;
+    for (int32_t i = 0; i < gObjects->NumElements; i++) {
+        FUObjectItem* it = ItemAt(i);
+        if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
+        UObject* o = it->Object;
+        if (o->ClassPrivate != (void*)cls) continue;
+        if (o->ObjectFlags & RF_ClassDefaultObj) continue;   // skip Default__ objects
+        return o;
+    }
+    return nullptr;
+}
+
+// Instances of any class whose name ends with "PlayerController" (class pointer -> bool is cached,
+// so we never read raw offsets on unrelated objects).
+static UObject* FindPlayerController()
+{
+    if (!gObjects) return nullptr;
+    static std::unordered_map<void*, bool> isPC;
+    std::string n;
+    for (int32_t i = 0; i < gObjects->NumElements; i++) {
+        FUObjectItem* it = ItemAt(i);
+        if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
+        UObject* o = it->Object;
+        void* cls = o->ClassPrivate;
+        if (!cls || (o->ObjectFlags & RF_ClassDefaultObj)) continue;
+        auto f = isPC.find(cls);
+        bool pc;
+        if (f == isPC.end()) {
+            pc = ReadName(((UObject*)cls)->NamePrivate.ComparisonIndex, n) && EndsWith(n, "PlayerController");
+            isPC[cls] = pc;
+        } else pc = f->second;
+        if (!pc) continue;
+        UObject* pawn = nullptr;
+        if (!Rd(o, OFF_APlayerController_Pawn, pawn) || !IsValidObject(pawn)) continue;
+        void* mv = nullptr;
+        if (!Rd(pawn, OFF_ACharacter_CharMovement, mv) || !mv) continue;
+        return o;
+    }
+    return nullptr;
+}
+
+// ------------------------------------------------------------
+//  Actor helpers (engine functions, so we do not depend on ComponentToWorld offsets)
+// ------------------------------------------------------------
+static FVector ActorLocation(UObject* actor)
+{
+    FVector v = {0, 0, 0};
+    if (!actor) return v;
+    typedef FVector (*Fn)(void*);
+    Fn f = GameFn<Fn>(FA_Actor_GetLocation);
+    return f ? f(actor) : v;
+}
+
+static void ActorSetLocation(UObject* actor, FVector loc)
+{
+    if (!actor) return;
+    typedef bool (*Fn)(void*, FVector, bool, void*, bool);
+    Fn f = GameFn<Fn>(FA_Actor_SetLocation);
+    if (!f) return;
+    u8 hit[0x100];
+    memset(hit, 0, sizeof(hit));
+    f(actor, loc, false, hit, true);
+}
+
+static int ReadArray(UObject* owner, uintptr_t off, UObject** out, int max)
+{
+    if (!owner) return 0;
+    TArray arr;
+    if (!Rd(owner, off, arr) || !arr.Data || arr.Num <= 0 || arr.Num > 256) return 0;
+    int n = 0;
+    for (int i = 0; i < arr.Num && n < max; i++) {
+        UObject* p = nullptr;
+        if (!SafeRead((const u8*)arr.Data + (size_t)i * sizeof(void*), &p, sizeof(p))) break;
+        if (IsValidObject(p)) out[n++] = p;
+    }
+    return n;
+}
+
+// ------------------------------------------------------------
+//  Object refresh (throttled, runs on the tick thread)
+// ------------------------------------------------------------
+static void RefreshObjects(double now)
+{
+    if (!gObjects) return;
+
+    // classes: keep retrying (the game may not have loaded them yet) but never more than every 2 s
+    static double nextClass = 0;
+    if (now >= nextClass && (!gClsBall || !gClsMatchData || !gClsPlayableMgr || !gClsEnvSettings)) {
+        nextClass = now + 2.0;
+        ClassTarget t[] = {
+            {"DBBall",                      &gClsBall,        nullptr},
+            {"MatchDataStore",              &gClsMatchData,   nullptr},
+            {"PKR_PlayableCharacterManager",&gClsPlayableMgr, nullptr},
+            {"UEMenuPlayEnvSettings",       &gClsEnvSettings, nullptr},
+        };
+        ResolveClasses(t, 4);
+    }
+
+    static double nextPC = 0, nextInst = 0;
+    if (!IsValidObject(gPlayerCtrl)) {
+        gPlayerCtrl = nullptr;
+        if (now >= nextPC) { nextPC = now + 1.0; gPlayerCtrl = FindPlayerController(); }
+    }
+    UObject* pawn = nullptr;
+    if (gPlayerCtrl && Rd(gPlayerCtrl, OFF_APlayerController_Pawn, pawn) && IsValidObject(pawn))
+        gPlayerPawn = pawn;       // follows the player you currently control (PES switches players)
+    else
+        gPlayerPawn = nullptr;
+
+    if (!IsValidObject(gPlayableMgr)) {
+        gPlayableMgr = nullptr;
+        if (now >= nextInst) { nextInst = now + 1.0; gPlayableMgr = FindInstanceOfClass(gClsPlayableMgr); }
+    }
+    UObject* balls[4];
+    int nb = IsValidObject(gPlayableMgr) ? ReadArray(gPlayableMgr, OFF_PlayableCharMgr_Balls, balls, 4) : 0;
+    if (nb > 0) gBall = balls[0];
+    else if (!IsValidObject(gBall)) {
+        gBall = nullptr;
+        if (now >= nextInst) { nextInst = now + 1.0; gBall = FindInstanceOfClass(gClsBall); }
+    }
+    gCharCount = IsValidObject(gPlayableMgr) ? ReadArray(gPlayableMgr, OFF_PlayableCharMgr_Chars, gCharList, 64) : 0;
+}
+
+static UObject* MatchStore()
+{
+    if (IsValidObject(gMatchStore)) return gMatchStore;
+    gMatchStore = FindInstanceOfClass(gClsMatchData);
+    return gMatchStore;
+}
+
+static bool InCharList(UObject* o)
+{
+    for (int i = 0; i < gCharCount; i++) if (gCharList[i] == o) return true;
+    return false;
+}
+
+// ------------------------------------------------------------
+//  Hooks
+// ------------------------------------------------------------
+static void GameThreadTick();
+
+// movement speed: ours x multiplier, every other player x0.5 (optional)
+static float (*orig_GetMaxSpeed)(void*) = nullptr;
+static float Hook_GetMaxSpeed(void* self)
+{
+    float v = orig_GetMaxSpeed ? orig_GetMaxSpeed(self) : 0.0f;
+    if (v <= 0.0f || !self || !(gCfg.speedBoost || gCfg.slowOthers)) return v;
+    UObject* owner = nullptr;
+    if (!SafeRead((const u8*)self + OFF_PawnMove_PawnOwner, &owner, sizeof(owner)) || !owner) return v;
+    if (owner == gPlayerPawn) return gCfg.speedBoost ? v * gCfg.speedMul : v;
+    if (gCfg.slowOthers && InCharList(owner)) return v * 0.5f;
+    return v;
+}
+
+// stamina gauge (UEMenuPlayEnvSettings)
+static void (*orig_SetStaminaGauge)(void*, bool) = nullptr;
+static void Hook_SetStaminaGauge(void* self, bool on)
+{
+    if (orig_SetStaminaGauge) orig_SetStaminaGauge(self, gCfg.infiniteStamina ? true : on);
+}
+
+static void (*orig_GetStaminaGauge)(void*, void*, bool) = nullptr;
+static void Hook_GetStaminaGauge(void* self, void* valPtr, bool on)
+{
+    if (orig_GetStaminaGauge) orig_GetStaminaGauge(self, valPtr, on);
+    if (!gCfg.infiniteStamina || !valPtr) return;
+    i32 cur = 0;
+    if (SafeRead(valPtr, &cur, sizeof(cur))) *(i32*)valPtr = 100;   // out-param is a valid int32&
+}
+
+// score lock
+static void (*orig_MatchData_GetScore)(void*, i32*, i32*) = nullptr;
+static void Hook_MatchData_GetScore(void* self, i32* home, i32* away)
+{
+    if (orig_MatchData_GetScore) orig_MatchData_GetScore(self, home, away);
+    if (!gCfg.scoreLock) return;
+    if (home) *home = HomeScore();
+    if (away) *away = AwayScore();
+}
+
+static void (*orig_MatchData_SetHome)(void*, i32) = nullptr;
+static void Hook_MatchData_SetHome(void* self, i32 v)
+{
+    if (gCfg.scoreLock) v = HomeScore();
+    if (orig_MatchData_SetHome) orig_MatchData_SetHome(self, v);
+}
+
+static void (*orig_MatchData_SetAway)(void*, i32) = nullptr;
+static void Hook_MatchData_SetAway(void* self, i32 v)
+{
+    if (gCfg.scoreLock) v = AwayScore();
+    if (orig_MatchData_SetAway) orig_MatchData_SetAway(self, v);
+}
+
+static float (*orig_GameScore_Get)(void*) = nullptr;
+static float Hook_GameScore_Get(void* self)
+{
+    float v = orig_GameScore_Get ? orig_GameScore_Get(self) : 0.0f;
+    return gCfg.scoreLock ? (float)HomeScore() : v;
+}
+
+static float (*orig_GameScore_GetRate)(void*) = nullptr;
+static float Hook_GameScore_GetRate(void* self)
+{
+    float v = orig_GameScore_GetRate ? orig_GameScore_GetRate(self) : 0.0f;
+    return gCfg.scoreLock ? 1.0f : v;
+}
+
+// time scale. The value is written while enabled and restored to 1.0 once when disabled.
+static bool gTimeApplied = false;
+static void* (*orig_World_GetWorldSettings)(void*) = nullptr;
+static void* Hook_World_GetWorldSettings(void* self)
+{
+    void* ws = orig_World_GetWorldSettings ? orig_World_GetWorldSettings(self) : nullptr;
+    if (!ws) return ws;
+    gWorldSettings = (UObject*)ws;
+    float* td = (float*)((u8*)ws + OFF_WorldSettings_TimeDilation);
+    if (gCfg.timeControl)      { *td = gCfg.timeScale; gTimeApplied = true; }
+    else if (gTimeApplied)     { *td = 1.0f;           gTimeApplied = false; }
+    return ws;
+}
+
+// FOV. This function runs every frame on the game thread, so it doubles as our tick source.
+static float (*orig_GetFOVAngle)(void*) = nullptr;
+static float Hook_GetFOVAngle(void* self)
+{
+    GameThreadTick();
+    if (gCfg.wideFov) return gCfg.fov;
+    return orig_GetFOVAngle ? orig_GetFOVAngle(self) : 90.0f;
+}
+
+// perfect QTE
+static uint8_t (*orig_QTE_GetResult)(void*, i32) = nullptr;
+static uint8_t Hook_QTE_GetResult(void* self, i32 idx)
+{
+    if (gCfg.qtePerfect) return QTE_RESULT_JUST;
+    return orig_QTE_GetResult ? orig_QTE_GetResult(self, idx) : 0;
+}
+static float (*orig_QTE_GetRate)(void*, i32) = nullptr;
+static float Hook_QTE_GetRate(void* self, i32 idx)
+{
+    if (gCfg.qtePerfect) return 1.0f;
+    return orig_QTE_GetRate ? orig_QTE_GetRate(self, idx) : 0.0f;
+}
+static uint8_t (*orig_QTE_GetLastResult)(void*) = nullptr;
+static uint8_t Hook_QTE_GetLastResult(void* self)
+{
+    if (gCfg.qtePerfect) return QTE_RESULT_JUST;
+    return orig_QTE_GetLastResult ? orig_QTE_GetLastResult(self) : 0;
+}
+static float (*orig_QTE_GetLastRate)(void*) = nullptr;
+static float Hook_QTE_GetLastRate(void* self)
+{
+    if (gCfg.qtePerfect) return 1.0f;
+    return orig_QTE_GetLastRate ? orig_QTE_GetLastRate(self) : 0.0f;
+}
+
+// ------------------------------------------------------------
+//  CheatManager helpers
+// ------------------------------------------------------------
+static void EnableCheatsOnController()
+{
+    if (!IsValidObject(gPlayerCtrl)) return;
+    typedef void (*Fn)(void*);
+    Fn f = GameFn<Fn>(FA_EnableCheats);
+    if (f) f(gPlayerCtrl);
+}
+
+static UObject* CheatMgr()
+{
+    if (!IsValidObject(gPlayerCtrl)) return nullptr;
+    UObject* cm = nullptr;
+    Rd(gPlayerCtrl, OFF_APlayerController_Cheat, cm);
+    if (!cm) {
+        EnableCheatsOnController();
+        Rd(gPlayerCtrl, OFF_APlayerController_Cheat, cm);
+    }
+    return cm;
+}
+
+static void CheatCall(uint64_t addr)
+{
+    UObject* cm = CheatMgr();
+    if (!cm) return;
+    typedef void (*Fn)(void*);
+    Fn f = GameFn<Fn>(addr);
+    if (f) f(cm);
+}
+
+static void CheatSlomo(float v)
+{
+    UObject* cm = CheatMgr();
+    if (!cm) return;
+    typedef void (*Fn)(void*, float);
+    Fn f = GameFn<Fn>(FA_Cheat_Slomo);
+    if (f) f(cm, v);
+}
+
+static void AddCoins(i32 amount)
+{
+    UObject* cm = CheatMgr();
+    if (!cm) return;
+    typedef void (*Fn)(void*, i32, i32, i32);
+    Fn f = GameFn<Fn>(FA_PesCheat_AddCoin);
+    if (f) f(cm, amount, amount, amount);
+}
+
+static void SetMatchResultWin()
+{
+    UObject* cm = CheatMgr();
+    if (!cm) return;
+    typedef void (*Fn)(void*, i32, i32, i32, i32);
+    Fn f = GameFn<Fn>(FA_PesCheat_MatchResult);
+    if (f) f(cm, 0, 0, 0, 0);
+}
+
+static void SetRadar(bool on)
+{
+    UObject* o = FindInstanceOfClass(gClsEnvSettings);
+    if (!o) return;
+    typedef void (*Fn)(void*, bool);
+    Fn f = GameFn<Fn>(FA_UEMenu_SetRadar);
+    if (f) f(o, on);
+}
+
+static void ApplyScoreNow()
+{
+    UObject* store = MatchStore();
+    if (!store) return;
+    typedef void (*SetInt)(void*, i32);
+    SetInt setHome = GameFn<SetInt>(FA_MatchData_SetHome);
+    SetInt setAway = GameFn<SetInt>(FA_MatchData_SetAway);
+    if (setHome) setHome(store, HomeScore());
+    if (setAway) setAway(store, AwayScore());
+}
+
+static void EndMatchNow()
+{
+    UObject* store = MatchStore();
+    if (!store) return;
+    typedef void (*SetPhaseFn)(void*, uint8_t);
+    SetPhaseFn setPhase = GameFn<SetPhaseFn>(FA_MatchData_SetPhase);
+    if (setPhase) setPhase(store, MATCH_PHASE_END);
+}
+
+// ------------------------------------------------------------
+//  Per-frame cheats
+// ------------------------------------------------------------
+static UObject* gMoveOwner   = nullptr;   // pawn whose originals are saved below
+static bool     gGravSaved   = false;  static float gSavedGravity = 1.0f, gSavedJump = 600.0f;
+static bool     gJumpSaved   = false;  static i32   gSavedJumpCount = 1;
+static std::vector<UObject*> gFrozen;
+static std::vector<float>    gFrozenOrig;
+
+static void RestorePawn(UObject* pawn)
+{
+    if (IsValidObject(pawn)) {
+        void* mv = nullptr;
+        if (Rd(pawn, OFF_ACharacter_CharMovement, mv) && mv) {
+            if (gGravSaved) {
+                *(float*)((u8*)mv + OFF_MoveComp_GravityScale)  = gSavedGravity;
+                *(float*)((u8*)mv + OFF_MoveComp_JumpZVelocity) = gSavedJump;
+            }
+        }
+        if (gJumpSaved) *(i32*)((u8*)pawn + OFF_ACharacter_JumpMaxCount) = gSavedJumpCount;
+    }
+    gGravSaved = false;
+    gJumpSaved = false;
+}
+
+static void ApplyPawnCheats()
+{
+    UObject* pawn = gPlayerPawn;
+    if (gMoveOwner != pawn) {              // you switched players: give the old one its values back
+        if (gMoveOwner) RestorePawn(gMoveOwner);
+        gMoveOwner = pawn;
+    }
+    if (!pawn) return;
+    void* mv = nullptr;
+    if (!Rd(pawn, OFF_ACharacter_CharMovement, mv) || !mv) return;
+
+    float g = 0, j = 0;
+    if (Rd(mv, OFF_MoveComp_GravityScale, g) && Rd(mv, OFF_MoveComp_JumpZVelocity, j)) {
+        if (gCfg.lowGravity) {
+            if (!gGravSaved) { gSavedGravity = g; gSavedJump = j; gGravSaved = true; }
+            *(float*)((u8*)mv + OFF_MoveComp_GravityScale)  = 0.35f;
+            *(float*)((u8*)mv + OFF_MoveComp_JumpZVelocity) = 900.0f;
+        } else if (gGravSaved) {
+            *(float*)((u8*)mv + OFF_MoveComp_GravityScale)  = gSavedGravity;
+            *(float*)((u8*)mv + OFF_MoveComp_JumpZVelocity) = gSavedJump;
+            gGravSaved = false;
+        }
+    }
+    i32 jc = 0;
+    if (Rd(pawn, OFF_ACharacter_JumpMaxCount, jc)) {
+        if (gCfg.jumpBoost) {
+            if (!gJumpSaved) { gSavedJumpCount = jc; gJumpSaved = true; }
+            *(i32*)((u8*)pawn + OFF_ACharacter_JumpMaxCount) = 99;
+        } else if (gJumpSaved) {
+            *(i32*)((u8*)pawn + OFF_ACharacter_JumpMaxCount) = gSavedJumpCount;
+            gJumpSaved = false;
+        }
+    }
+}
+
+static void ApplyBallCheats()
+{
+    if (!IsValidObject(gPlayerPawn) || !IsValidObject(gBall)) return;
+    if (gCfg.ballMagnet) {
+        FVector p = ActorLocation(gPlayerPawn);
+        p.Z += kBallFootZ;
+        ActorSetLocation(gBall, p);
+    }
+    if (gCfg.followBall) {
+        FVector b = ActorLocation(gBall);
+        b.Z -= kBallFootZ;
+        ActorSetLocation(gPlayerPawn, b);
+    }
+}
+
+static void UnfreezeAll()
+{
+    for (size_t i = 0; i < gFrozen.size(); i++)
+        if (IsValidObject(gFrozen[i]))
+            *(float*)((u8*)gFrozen[i] + OFF_AActor_CustomTimeDilation) = gFrozenOrig[i];
+    gFrozen.clear();
+    gFrozenOrig.clear();
+}
+
+// freezes every player except the one you control; new / switched players are picked up each refresh
+static void SyncFreeze()
+{
+    if (!gCfg.freezeOthers) { if (!gFrozen.empty()) UnfreezeAll(); return; }
+    for (size_t i = 0; i < gFrozen.size();) {
+        if (!IsValidObject(gFrozen[i])) { gFrozen.erase(gFrozen.begin() + i); gFrozenOrig.erase(gFrozenOrig.begin() + i); }
+        else ++i;
+    }
+    for (int k = 0; k < gCharCount; k++) {
+        UObject* c = gCharList[k];
+        auto it = std::find(gFrozen.begin(), gFrozen.end(), c);
+        if (c == gPlayerPawn) {            // the player you now control must move again
+            if (it != gFrozen.end()) {
+                size_t idx = (size_t)(it - gFrozen.begin());
+                *(float*)((u8*)c + OFF_AActor_CustomTimeDilation) = gFrozenOrig[idx];
+                gFrozen.erase(it); gFrozenOrig.erase(gFrozenOrig.begin() + idx);
+            }
+            continue;
+        }
+        if (it != gFrozen.end()) continue;
+        float cur = 1.0f;
+        if (!Rd(c, OFF_AActor_CustomTimeDilation, cur)) continue;
+        gFrozen.push_back(c);
+        gFrozenOrig.push_back(cur);
+        *(float*)((u8*)c + OFF_AActor_CustomTimeDilation) = 0.0f;
+    }
+}
+
+// puts the world time back to 1.0 even if K2_GetWorldSettings is not called again
+static void ApplyWorldRestore()
+{
+    if (!gTimeApplied || gCfg.timeControl) return;
+    if (IsValidObject(gWorldSettings))
+        *(float*)((u8*)gWorldSettings + OFF_WorldSettings_TimeDilation) = 1.0f;
+    gTimeApplied = false;
+}
+
+// ------------------------------------------------------------
+//  ESP data (written on the tick thread, read by the UI thread)
+// ------------------------------------------------------------
+struct EspItem { float x, y, h, dist; int kind; char label[32]; };   // kind 1 = player, 2 = ball
+static EspItem    gEspBuf[64];
+static int        gEspCount = 0;
+static std::mutex gEspMutex;
+
+static bool W2S(UObject* pc, FVector w, FVector2D& out)
+{
+    typedef bool (*Fn)(void*, FVector, FVector2D*, bool);
+    static Fn fn = nullptr;
+    if (!fn) fn = GameFn<Fn>(FA_ProjectToScreen);
+    if (!fn) return false;
+    FVector2D v = {0, 0};
+    if (!fn(pc, w, &v, false)) return false;
+    out = v;
+    return true;
+}
+
+static void UpdateESP()
+{
+    EspItem tmp[64];
+    int n = 0;
+    bool want = gCfg.espBoxes || gCfg.espBall || gCfg.espInfo;
+    if (want && IsValidObject(gPlayerCtrl) && IsValidObject(gPlayerPawn)) {
+        FVector pp = ActorLocation(gPlayerPawn);
+        if (gCfg.espBoxes || gCfg.espInfo) {
+            for (int i = 0; i < gCharCount && n < 60; i++) {
+                UObject* ch = gCharList[i];
+                if (ch == gPlayerPawn) continue;
+                FVector c = ActorLocation(ch), foot = c, head = c;
+                foot.Z -= kCapsuleHalf;
+                head.Z += kCapsuleHalf;
+                FVector2D a = {0, 0}, b = {0, 0};
+                if (!W2S(gPlayerCtrl, foot, a) || !W2S(gPlayerCtrl, head, b)) continue;
+                float hh = fabsf(a.Y - b.Y);
+                if (hh < 8.0f) continue;
+                float dx = c.X - pp.X, dy = c.Y - pp.Y, dz = c.Z - pp.Z;
+                EspItem& it = tmp[n++];
+                it.x = a.X; it.y = a.Y; it.h = hh; it.kind = 1;
+                it.dist = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
+                snprintf(it.label, sizeof(it.label), "P%d %.0fm", i + 1, it.dist);
+            }
+        }
+        if ((gCfg.espBall || gCfg.espInfo) && IsValidObject(gBall) && n < 62) {
+            FVector bp = ActorLocation(gBall), top = bp;
+            top.Z += 25.0f;
+            FVector2D a = {0, 0}, c = {0, 0};
+            if (W2S(gPlayerCtrl, bp, a) && W2S(gPlayerCtrl, top, c)) {
+                EspItem& it = tmp[n++];
+                it.x = a.X; it.y = a.Y; it.h = fmaxf(8.0f, fabsf(a.Y - c.Y)); it.kind = 2;
+                float dx = bp.X - pp.X, dy = bp.Y - pp.Y, dz = bp.Z - pp.Z;
+                it.dist = sqrtf(dx * dx + dy * dy + dz * dz) / 100.0f;
+                snprintf(it.label, sizeof(it.label), "BALL %.0fm", it.dist);
+            }
+        }
+    }
+    std::lock_guard<std::mutex> lk(gEspMutex);
+    memcpy(gEspBuf, tmp, sizeof(EspItem) * (size_t)n);
+    gEspCount = n;
+}
+
+inline int CopyEsp(EspItem* out, int max)
+{
+    std::lock_guard<std::mutex> lk(gEspMutex);
+    int n = gEspCount < max ? gEspCount : max;
+    memcpy(out, gEspBuf, sizeof(EspItem) * (size_t)n);
+    return n;
+}
+
+// ------------------------------------------------------------
+//  Actions requested by the UI (executed on the tick thread, never on the UI thread)
+// ------------------------------------------------------------
+enum Act {
+    ACT_COINS_10K = 1, ACT_COINS_99K, ACT_APPLY_SCORE, ACT_END_MATCH, ACT_RESULT_WIN,
+    ACT_GOD, ACT_FLY, ACT_GHOST, ACT_PLAYERS_ONLY,
+    ACT_SLOMO_SLOW, ACT_SLOMO_NORMAL, ACT_SLOMO_FAST,
+    ACT_UNLOCK, ACT_RADAR, ACT_RESET
+};
+
+static std::mutex       gQMutex;
+static std::vector<int> gQueue;
+
+inline void Post(int a)
+{
+    std::lock_guard<std::mutex> lk(gQMutex);
+    if (gQueue.size() < 32) gQueue.push_back(a);
+}
+
+static void ResetAll()
+{
+    if (gCfg.god)         CheatCall(FA_Cheat_God);          // these four are toggles inside the game
+    if (gCfg.fly)         CheatCall(FA_Cheat_Fly);
+    if (gCfg.ghost)       CheatCall(FA_Cheat_Ghost);
+    if (gCfg.playersOnly) CheatCall(FA_Cheat_PlayersOnly);
+    if (gCfg.radar)       SetRadar(false);
+    CheatSlomo(1.0f);
+    float keepScale = gCfg.espScaleAdj;
+    gCfg = Cfg();
+    gCfg.espScaleAdj = keepScale;
+    UnfreezeAll();
+    RestorePawn(gMoveOwner);
+    // time dilation is restored by ApplyWorldRestore() on the next tick (gTimeApplied stays true)
+}
+
+static void RunAction(int a)
+{
+    switch (a) {
+        case ACT_COINS_10K:   AddCoins(10000); break;
+        case ACT_COINS_99K:   AddCoins(99000); break;
+        case ACT_APPLY_SCORE: ApplyScoreNow(); break;
+        case ACT_END_MATCH:   EndMatchNow(); break;
+        case ACT_RESULT_WIN:  SetMatchResultWin(); break;
+        case ACT_GOD:         CheatCall(FA_Cheat_God); break;
+        case ACT_FLY:         CheatCall(FA_Cheat_Fly); break;
+        case ACT_GHOST:       CheatCall(FA_Cheat_Ghost); break;
+        case ACT_PLAYERS_ONLY:CheatCall(FA_Cheat_PlayersOnly); break;
+        case ACT_SLOMO_SLOW:  CheatSlomo(0.3f); break;
+        case ACT_SLOMO_NORMAL:CheatSlomo(1.0f); break;
+        case ACT_SLOMO_FAST:  CheatSlomo(5.0f); break;
+        case ACT_UNLOCK:      EnableCheatsOnController(); break;
+        case ACT_RADAR:       SetRadar(gCfg.radar); break;
+        case ACT_RESET:       ResetAll(); break;
+        default: break;
+    }
+}
+
+static void DrainActions()
+{
+    std::vector<int> q;
+    {
+        std::lock_guard<std::mutex> lk(gQMutex);
+        q.swap(gQueue);
+    }
+    for (size_t i = 0; i < q.size(); i++) RunAction(q[i]);
+}
+
+// ------------------------------------------------------------
+//  Runtime resolution + tick
+// ------------------------------------------------------------
+static bool LooksLikeObjectArray(void* p)
+{
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p;
+    if (a < 0x10000 || a > 0x00007FFFFFFFFFFFULL) return false;
+    i32 num = 0, max = 0;
+    void* objs = nullptr;
+    if (!Rd(p, 0x24, num) || !Rd(p, 0x20, max) || !Rd(p, 0x10, objs)) return false;
+    return objs != nullptr && num > 1000 && num < 5000000 && max >= num;
+}
+
+static bool LooksLikeNamePool(void* p)
+{
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p;
+    if (a < 0x10000 || a > 0x00007FFFFFFFFFFFULL) return false;
+    void* blocks = nullptr;
+    if (!Rd(p, 0xD0, blocks)) return false;
+    return blocks && (uintptr_t)blocks > 0x10000 && (uintptr_t)blocks < 0x00007FFFFFFFFFFFULL;
+}
+
+static void ResolveRuntime()
+{
+    if (!gImageBase) {
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char* n = _dyld_get_image_name(i);
+            if (n && strstr(n, "PESmobile.app/PESmobile")) {
+                gImageBase = (uintptr_t)_dyld_get_image_header(i);
+                break;
+            }
+        }
+        if (!gImageBase) gImageBase = (uintptr_t)_dyld_get_image_header(0);
+        if (!gImageBase) return;
+        NSLog(@"[PES] image base = %p", (void*)gImageBase);
+    }
+    if (!gObjects) {
+        void* sym = dlsym(RTLD_DEFAULT, "GUObjectArray");
+        if (LooksLikeObjectArray(sym)) gObjects = (FUObjectArray*)sym;
+        else {
+            void* fb = (void*)Addr(GOBJECTS_ADDR);
+            if (LooksLikeObjectArray(fb)) gObjects = (FUObjectArray*)fb;
+        }
+    }
+    if (!gNames) {
+        void* sym = dlsym(RTLD_DEFAULT, "GNameBlocksDebug");
+        if (LooksLikeNamePool(sym)) gNames = (FNamePool*)sym;
+        else {
+            void* fb = (void*)Addr(GNAMES_ADDR);
+            if (LooksLikeNamePool(fb)) gNames = (FNamePool*)fb;
+        }
+    }
+}
+
+static void CheatTick()
+{
+    double now = NowSec();
+    if (!gObjects || !gNames) {            // the engine may not be up yet: keep trying, once per second
+        static double nextResolve = 0;
+        if (now >= nextResolve) { nextResolve = now + 1.0; ResolveRuntime(); }
+        if (!gObjects || !gNames) return;
+    }
+    static double nextRefresh = 0;
+    if (now >= nextRefresh) {
+        nextRefresh = now + 0.25;
+        RefreshObjects(now);
+        SyncFreeze();
+    }
+    DrainActions();
+    ApplyWorldRestore();
+    ApplyPawnCheats();
+    ApplyBallCheats();
+    UpdateESP();
+}
+
+static void GameThreadTick()
+{
+    double now = NowSec();
+    gLastHookTick.store(now);
+    static double last = 0;
+    if (now - last < 0.016) return;
+    last = now;
+    if (gTickBusy.exchange(true)) return;   // also stops recursion (W2S may call back into the camera)
+    CheatTick();
+    gTickBusy.store(false);
+}
+
+// fallback when the FOV hook is never called: tick from the main thread instead
+inline bool HookTickAlive() { return NowSec() - gLastHookTick.load() < 0.5; }
+inline void TickFallback()
+{
+    if (gTickBusy.exchange(true)) return;
+    CheatTick();
+    gTickBusy.store(false);
+}
+
+static void InstallHooks()
+{
+    static bool done = false;
+    if (done || !gImageBase) return;
+    done = true;
+    #define HOOK(FA, HK, ORIG) MSHookFunction((void*)Addr(FA), (void*)HK, (void**)&ORIG)
+    HOOK(FA_GetMaxSpeed,           Hook_GetMaxSpeed,           orig_GetMaxSpeed);
+    HOOK(FA_SetStaminaGauge,       Hook_SetStaminaGauge,       orig_SetStaminaGauge);
+    HOOK(FA_GetStaminaGauge,       Hook_GetStaminaGauge,       orig_GetStaminaGauge);
+    HOOK(FA_MatchData_GetScore,    Hook_MatchData_GetScore,    orig_MatchData_GetScore);
+    HOOK(FA_MatchData_SetHome,     Hook_MatchData_SetHome,     orig_MatchData_SetHome);
+    HOOK(FA_MatchData_SetAway,     Hook_MatchData_SetAway,     orig_MatchData_SetAway);
+    HOOK(FA_GameScore_Get,         Hook_GameScore_Get,         orig_GameScore_Get);
+    HOOK(FA_GameScore_GetRate,     Hook_GameScore_GetRate,     orig_GameScore_GetRate);
+    HOOK(FA_World_GetWorldSettings,Hook_World_GetWorldSettings,orig_World_GetWorldSettings);
+    HOOK(FA_GetFOVAngle,           Hook_GetFOVAngle,           orig_GetFOVAngle);
+    HOOK(FA_QTE_GetResult,         Hook_QTE_GetResult,         orig_QTE_GetResult);
+    HOOK(FA_QTE_GetRate,           Hook_QTE_GetRate,           orig_QTE_GetRate);
+    HOOK(FA_QTE_GetLastResult,     Hook_QTE_GetLastResult,     orig_QTE_GetLastResult);
+    HOOK(FA_QTE_GetLastRate,       Hook_QTE_GetLastRate,       orig_QTE_GetLastRate);
+    #undef HOOK
+}
+
+// ---- public API for the UI ----
+inline void StartEngine()      { ResolveRuntime(); InstallHooks(); }
+inline bool EngineReady()      { return gObjects && gNames; }
+inline bool HasPlayer()        { return gPlayerPawn != nullptr; }
+inline bool HasBall()          { return gBall != nullptr; }
+inline int  EspCount()         { std::lock_guard<std::mutex> lk(gEspMutex); return gEspCount; }
+inline bool EspEnabled()       { return gCfg.espBoxes || gCfg.espBall || gCfg.espInfo; }
+
+inline int ActiveCount()
+{
+    const Cfg& c = gCfg;
+    bool f[] = { c.infiniteStamina, c.speedBoost, c.lowGravity, c.jumpBoost, c.ballMagnet, c.followBall,
+                 c.scoreLock, c.timeControl, c.wideFov, c.qtePerfect, c.freezeOthers, c.slowOthers,
+                 c.espBoxes, c.espBall, c.espInfo, c.radar, c.god, c.fly, c.ghost, c.playersOnly };
+    int n = 0;
+    for (bool b : f) if (b) n++;
+    return n;
+}
+
+} // namespace Pes
 
 namespace ArssMenu {
 
@@ -29,44 +1095,124 @@ static const ImVec4 kAccent2 = ImVec4(0.250f, 0.620f, 0.950f, 1.0f);
 static const ImVec4 kMuted   = ImVec4(0.600f, 0.600f, 0.700f, 1.0f);
 static const ImVec4 kStatus  = ImVec4(0.450f, 0.700f, 1.000f, 1.0f);
 
+
 struct State {
-    bool open = true;
-    int  tab  = 0;
-    bool antiOBS = false;
-
-    // pill
-    bool showPill = true;
-    int  countA = 0;               // <- first number  (set from your logic)
-    int  countB = 0;               // <- second number (set from your logic)
-
-    // radar display
-    bool  enableRadar = true;
-    int   radarMode = 0;
-    float markerDot = 1.37f;
-    bool  offscreenArrows = true;
-    float arrowSize = 9.1f;
-    bool  showCrosshair = true;
-    float crosshairThick = 1.0f;
-    // radar colors
-    int   colorMode = 0;
-    bool  enemyBorder = true;
-    float borderThick = 2.2f;
-    float crosshairCol[3] = {1.f, 1.f, 1.f};
-    float enemyBorderCol[3] = {0.62f, 0.12f, 1.f};
-    // elements
-    bool  showNames = true, showHealth = true, showBomb = true, showKits = true;
-    float infoScale = 0.94f;
-    // trigger & bhop
-    bool  triggerEnable = false;  float triggerDelay = 35.f;
-    bool  bhopEnable = false;     bool autoStrafe = false;
-    // hud
-    bool  hudWatermark = true, hudKeybinds = false, hudSpectators = false;
-    float hudScale = 1.0f;
-    // settings
-    bool  saveOnExit = true;
+    bool  open = true;
+    int   tab  = 0;
+    int   lang = 0;                // 0 = English, 1 = Thai
+    bool  showPill = true;
+    int   countA = 0;              // pill: active features
+    int   countB = 0;              // pill: ESP targets on screen
     float menuAlpha = 1.0f;
 };
 inline State& S() { static State s; return s; }
+inline bool g_thaiOK = false;      // set when a Thai-capable font was merged into the atlas
+inline float g_gameScale = 0.f;    // game view pixels per point (refreshed from the UI thread)
+
+// ---------------- localisation (English / Thai) ----------------
+// One table, one macro: ids and both languages stay aligned, so a missing translation cannot happen.
+#define PES_STRINGS(X) \
+    X(TAB_ONLINE,   "ONLINE",   "ออนไลน์") \
+    X(TAB_OFFLINE,  "OFFLINE",  "ออฟไลน์") \
+    X(TAB_ESP,      "ESP",      "ESP") \
+    X(TAB_SETTINGS, "SETTINGS", "ตั้งค่า") \
+    X(P_PLAYER,     "PLAYER",   "ผู้เล่น") \
+    X(P_VIEW,       "VIEW",     "มุมมอง") \
+    X(P_MATCH,      "MATCH",    "การแข่งขัน") \
+    X(P_BALL,       "BALL",     "ลูกบอล") \
+    X(P_RESOURCES,  "RESOURCES","ทรัพยากร") \
+    X(P_MATCH_TOOLS,"MATCH TOOLS", "เครื่องมือแมตช์") \
+    X(P_CONSOLE,    "DEBUG CONSOLE", "คอนโซลดีบัก") \
+    X(P_ESP,        "ESP OVERLAY", "ESP บนหน้าจอ") \
+    X(P_LANG,       "LANGUAGE", "ภาษา") \
+    X(P_STATUS,     "STATUS",   "สถานะ") \
+    X(P_MENU,       "MENU",     "เมนู") \
+    X(P_ABOUT,      "ABOUT",    "เกี่ยวกับ") \
+    X(F_STAMINA,    "Infinite Stamina", "พลังงานไม่จำกัด") \
+    X(F_SPEED,      "Speed Boost", "เพิ่มความเร็ว") \
+    X(F_JUMP,       "Infinite Jump", "กระโดดไม่จำกัด") \
+    X(F_LOWGRAV,    "Low Gravity / High Jump", "แรงโน้มถ่วงต่ำ / กระโดดสูง") \
+    X(F_FOV,        "Wide FOV", "มุมมองกว้าง") \
+    X(F_RADAR,      "Always-On Radar", "เรดาร์แสดงตลอด") \
+    X(F_QTE,        "Perfect QTE", "QTE สมบูรณ์แบบ") \
+    X(F_SCORELOCK,  "Lock Score", "ล็อกสกอร์") \
+    X(F_TIME,       "Time Scale", "ปรับความเร็วเวลา") \
+    X(F_FREEZE,     "Freeze Other Players", "แช่แข็งผู้เล่นอื่น") \
+    X(F_SLOW,       "Slow Other Players 50%", "ชะลอผู้เล่นอื่น 50%") \
+    X(F_MAGNET,     "Ball Magnet", "ดูดบอลเข้าเท้า") \
+    X(F_FOLLOW,     "Teleport To Ball", "วาร์ปไปหาบอล") \
+    X(SL_MULT,      "Multiplier", "ตัวคูณ") \
+    X(SL_FOV,       "FOV", "FOV") \
+    X(SL_HOME,      "Home", "เจ้าบ้าน") \
+    X(SL_AWAY,      "Away", "ทีมเยือน") \
+    X(SL_SCALE,     "Scale", "สเกล") \
+    X(SL_ALPHA,     "Opacity", "ความทึบ") \
+    X(H_OTHERS,     "Affects every player except the one you control (the game gives no team info).", \
+                    "มีผลกับผู้เล่นทุกคนยกเว้นตัวที่คุณคุม (เกมไม่มีข้อมูลทีม)") \
+    X(H_ESP_SCALE,  "If the boxes are offset from the players, adjust Scale.", \
+                    "ถ้ากรอบไม่ตรงกับตัวผู้เล่น ให้ปรับสเกล") \
+    X(H_THAI_MISSING, "Thai font not found - showing English. Put a Thai .ttf at Documents/ArssThai.ttf", \
+                    "Thai font not found - showing English. Put a Thai .ttf at Documents/ArssThai.ttf") \
+    X(A_COINS_10K,  "Add 10,000 Coins / GP / Points", "เพิ่ม 10,000 เหรียญ / GP / แต้ม") \
+    X(A_COINS_99K,  "Add 99,000 Coins / GP / Points", "เพิ่ม 99,000 เหรียญ / GP / แต้ม") \
+    X(A_APPLY_SCORE,"Apply Score Now", "ตั้งสกอร์ทันที") \
+    X(A_END_MATCH,  "End Match Now", "จบแมตช์ทันที") \
+    X(A_RESULT_WIN, "Set Event Result = Win", "ตั้งผลอีเวนต์ = ชนะ") \
+    X(C_GOD,        "God Mode", "โหมดอมตะ") \
+    X(C_FLY,        "Fly", "บิน") \
+    X(C_GHOST,      "Ghost (No Clip)", "ผี (ทะลุสิ่งกีดขวาง)") \
+    X(C_PLAYERSONLY,"Players Only (Freeze World)", "หยุดโลก (เฉพาะผู้เล่น)") \
+    X(C_SLOMO_SLOW, "Slow 0.3x", "ช้า 0.3x") \
+    X(C_SLOMO_NORMAL,"Normal 1x", "ปกติ 1x") \
+    X(C_SLOMO_FAST, "Fast 5x", "เร็ว 5x") \
+    X(C_UNLOCK,     "Unlock Debug Console", "ปลดล็อกคอนโซลดีบัก") \
+    X(C_RESET,      "Reset Everything", "รีเซ็ตทั้งหมด") \
+    X(E_BOX,        "Player Boxes", "กรอบผู้เล่น") \
+    X(E_BALL,       "Ball Marker", "จุดลูกบอล") \
+    X(E_INFO,       "Name / Distance", "ชื่อ / ระยะทาง") \
+    X(E_TARGETS,    "Targets on screen", "เป้าหมายบนหน้าจอ") \
+    X(S_LANG,       "Language", "ภาษา") \
+    X(S_PILL,       "Show Top Pill", "แสดงแถบด้านบน") \
+    X(S_HIDE,       "Hide Menu", "ซ่อนเมนู") \
+    X(ST_ENGINE,    "Game engine", "เอนจินเกม") \
+    X(ST_PLAYER,    "Your player", "ผู้เล่นของคุณ") \
+    X(ST_BALL,      "Ball", "ลูกบอล") \
+    X(ST_OK,        "ready", "พร้อม") \
+    X(ST_WAIT,      "waiting", "กำลังรอ") \
+    X(APP_SUB,      "eFootball PES 11.2.0", "eFootball PES 11.2.0") \
+    X(ABOUT_1,      "PES 11.2.0 trainer", "เทรนเนอร์ PES 11.2.0") \
+    X(ABOUT_2,      "ImGui + Metal / iOS dylib", "ImGui + Metal / ไดลิบ iOS")
+
+enum StrId {
+#define X(id, en, th) id,
+    PES_STRINGS(X)
+#undef X
+    STR_COUNT
+};
+
+static const char* const kText[STR_COUNT][2] = {
+#define X(id, en, th) { en, th },
+    PES_STRINGS(X)
+#undef X
+};
+
+// text in the current language (falls back to English when no Thai font was found)
+inline const char* Tr(StrId id) {
+    int l = (S().lang == 1 && g_thaiOK) ? 1 : 0;
+    return kText[id][l];
+}
+
+#define PES_LANG_KEY @"ArssPesLang"
+inline void SaveLang() {
+    [[NSUserDefaults standardUserDefaults] setInteger:S().lang forKey:PES_LANG_KEY];
+}
+inline void LoadLang() {
+    NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+    if ([d objectForKey:PES_LANG_KEY]) { S().lang = (int)[d integerForKey:PES_LANG_KEY]; return; }
+    NSString* pref = NSLocale.preferredLanguages.firstObject;      // first launch: follow the device language
+    S().lang = (pref && [pref hasPrefix:@"th"]) ? 1 : 0;
+}
+
 inline float g_safeTop = 0.f;
 inline ImTextureID g_logo = (ImTextureID)0;   // KZ logo (loaded in ArssView init)
 inline bool g_fast = true;                    // true while anything animates (60fps)
@@ -95,25 +1241,26 @@ inline float Anim(ImGuiID id, float target, float speed) {
     return cur;
 }
 
-// ---------------- touch scrolling (drag anywhere, inertia) ----------------
+// ---------------- touch scrolling (drag anywhere, inertia, zero-frame latency) ----------------
 struct ScrollState {
-    float vel = 0.f, scrollAtClick = 0.f, bar = 0.f;
+    float scroll = 0.f, maxY = 0.f, vel = 0.f, scrollAtClick = 0.f, bar = 0.f;
     bool  armed = false, dragging = false;
 };
 inline ScrollState g_scrSide, g_scrContent;
 inline bool g_scrolling = false;        // a touch-scroll gesture is in progress
 inline bool g_sliderLock = false;       // a slider is being dragged horizontally
 inline bool g_sliderLockPrev = false;
-static constexpr float kDragThr = 6.f;  // points before a touch becomes a gesture
+static constexpr float kDragThr = 4.f;  // points before a touch becomes a gesture
 
-inline void TouchScroll(ScrollState& st) {
+// call BEFORE BeginChild, with the child's screen rect
+inline void TouchScrollUpdate(ScrollState& st, ImVec2 rmin, ImVec2 rmax) {
     ImGuiIO& io = ImGui::GetIO();
     float dt = io.DeltaTime;
-    float maxY = ImGui::GetScrollMaxY();
-
-    if (ImGui::IsMouseClicked(0) && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
-        st.armed = true; st.dragging = false; st.vel = 0.f;
-        st.scrollAtClick = ImGui::GetScrollY();
+    bool inside = io.MousePos.x >= rmin.x && io.MousePos.x <= rmax.x &&
+                  io.MousePos.y >= rmin.y && io.MousePos.y <= rmax.y;
+    if (ImGui::IsMouseClicked(0) && inside &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) {
+        st.armed = true; st.dragging = false; st.vel = 0.f; st.scrollAtClick = st.scroll;
     }
     if (st.armed) {
         if (io.MouseDown[0]) {
@@ -122,24 +1269,28 @@ inline void TouchScroll(ScrollState& st) {
                 st.dragging = true; g_scrolling = true;
             }
             if (st.dragging) {
-                ImGui::ClearActiveID();   // cancel taps on checkboxes/buttons under the finger
-                float target = ImClamp(st.scrollAtClick - d.y, 0.f, maxY);
-                float prev = ImGui::GetScrollY();
-                ImGui::SetScrollY(target);
-                float v = (target - prev) / dt;
-                st.vel = ImLerp(st.vel, ImClamp(v, -3000.f, 3000.f), 0.4f);
+                float target = ImClamp(st.scrollAtClick - d.y, 0.f, st.maxY);
+                float v = (target - st.scroll) / dt;
+                st.vel = ImLerp(st.vel, ImClamp(v, -3000.f, 3000.f), 0.5f);
+                st.scroll = target;
             }
         } else {
             st.armed = false; st.dragging = false; g_scrolling = false;
         }
     } else if (fabsf(st.vel) > 6.f) {      // inertia after release
-        float ny = ImClamp(ImGui::GetScrollY() + st.vel * dt, 0.f, maxY);
-        ImGui::SetScrollY(ny);
-        if (ny <= 0.f || ny >= maxY) st.vel = 0.f;
+        st.scroll = ImClamp(st.scroll + st.vel * dt, 0.f, st.maxY);
+        if (st.scroll <= 0.f || st.scroll >= st.maxY) st.vel = 0.f;
         st.vel *= expf(-3.2f * dt);
     } else {
         st.vel = 0.f;
     }
+    ImGui::SetNextWindowScroll(ImVec2(0.f, st.scroll));
+}
+// call right AFTER BeginChild
+inline void TouchScrollBegin(ScrollState& st) {
+    st.maxY = ImGui::GetScrollMaxY();
+    st.scroll = ImClamp(ImGui::GetScrollY(), 0.f, ImMax(st.maxY, 0.f));
+    if (st.dragging) ImGui::ClearActiveID();   // cancel taps on widgets under the finger
 }
 
 // thin auto-hiding scroll indicator (visual only)
@@ -425,85 +1576,110 @@ inline void TwoCols(float avail, L left, R right) {
     } else { left(avail); right(avail); }
 }
 
-inline void PageRadar(float avail) {
-    State& s = S();
+inline void NoteText(const char* t) {
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextColored(kMuted, "%s", t);
+    ImGui::PopTextWrapPos();
+}
+
+inline void StatusLine(const char* label, bool ok) {
+    ImGui::TextColored(kMuted, "%s:", label);
+    ImGui::SameLine();
+    ImGui::TextColored(ok ? ImVec4(0.45f, 0.90f, 0.55f, 1.f) : kStatus, "%s", ok ? Tr(ST_OK) : Tr(ST_WAIT));
+}
+
+inline void PageOnline(float avail) {
+    Pes::Cfg& c = Pes::gCfg;
     TwoCols(avail,
         [&](float w) {
-            BeginPanel("RADAR DISPLAY", w);
-            Check("Enable Radar", &s.enableRadar);
-            static const char* modes[] = {"In-Game (HUD Sync)", "Standalone", "Overlay"};
-            ComboRow("Radar Mode", &s.radarMode, modes, 3);
-            SliderRow("Marker Dot Size", &s.markerDot, 0.5f, 3.0f, "%.2fx");
-            Check("Offscreen Arrows", &s.offscreenArrows);
-            SliderRow("Arrow Size", &s.arrowSize, 2.f, 20.f, "%.1f");
-            Check("Show Crosshair", &s.showCrosshair);
-            SliderRow("Crosshair Thickness", &s.crosshairThick, 0.5f, 5.f, "%.1f px");
+            BeginPanel(Tr(P_PLAYER), w);
+            Check(Tr(F_STAMINA), &c.infiniteStamina);
+            Check(Tr(F_SPEED), &c.speedBoost);
+            if (c.speedBoost) SliderRow(Tr(SL_MULT), &c.speedMul, 1.f, 10.f, "%.1fx");
+            Check(Tr(F_JUMP), &c.jumpBoost);
+            Check(Tr(F_LOWGRAV), &c.lowGravity);
             EndPanel();
 
-            BeginPanel("MAP REPOSITORY UPDATER", w);
-            ImGui::PushTextWrapPos(0.f);
-            ImGui::TextColored(kMuted, "Maps are synced directly with GitHub");
-            ImGui::TextColored(kMuted, "Anyqwer/mapname.");
-            ImGui::TextColored(kStatus, "Status: Maps are up to date");
-            ImGui::PopTextWrapPos();
-            if (ActionButton("Sync & Download Maps from GitHub", ImVec2(-1, U(34.f)))) {
-                // TODO: start your map sync here
+            BeginPanel(Tr(P_VIEW), w);
+            Check(Tr(F_FOV), &c.wideFov);
+            if (c.wideFov) SliderRow(Tr(SL_FOV), &c.fov, 60.f, 150.f, "%.0f");
+            if (Check(Tr(F_RADAR), &c.radar)) Pes::Post(Pes::ACT_RADAR);
+            EndPanel();
+        },
+        [&](float w) {
+            BeginPanel(Tr(P_MATCH), w);
+            Check(Tr(F_QTE), &c.qtePerfect);
+            Check(Tr(F_SCORELOCK), &c.scoreLock);
+            if (c.scoreLock) {
+                SliderRow(Tr(SL_HOME), &c.homeScore, 0.f, 99.f, "%.0f");
+                SliderRow(Tr(SL_AWAY), &c.awayScore, 0.f, 99.f, "%.0f");
             }
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel("RADAR COLORS", w);
-            static const char* cm[] = {"Team Colors", "Static", "Health"};
-            ComboRow("Color Mode", &s.colorMode, cm, 3, 0.56f);
-            Check("Enemy Border Outline", &s.enemyBorder);
-            SliderRow("Border Thickness", &s.borderThick, 0.5f, 6.f, "%.1f");
-            ImGui::PushTextWrapPos(0.f);
-            ImGui::TextColored(kMuted, "Teammates and enemies tinted using competitive palette.");
-            ImGui::PopTextWrapPos();
-            ColorRow("Crosshair Color", s.crosshairCol);
-            ColorRow("Enemy Border Color", s.enemyBorderCol);
+            Check(Tr(F_TIME), &c.timeControl);
+            if (c.timeControl) SliderRow(Tr(SL_MULT), &c.timeScale, 0.25f, 4.f, "%.2fx");
+            Check(Tr(F_FREEZE), &c.freezeOthers);
+            Check(Tr(F_SLOW), &c.slowOthers);
+            if (c.freezeOthers || c.slowOthers) NoteText(Tr(H_OTHERS));
             EndPanel();
 
-            BeginPanel("ELEMENTS & ICONS", w);
-            Check("Show Player Names", &s.showNames);
-            Check("Show Player Health Bars", &s.showHealth);
-            Check("Show Bomb & Defusal State", &s.showBomb);
-            Check("Show Dropped Defuse Kits", &s.showKits);
-            SliderRow("Radar Info Scale", &s.infoScale, 0.5f, 2.f, "%.2fx");
+            BeginPanel(Tr(P_BALL), w);
+            Check(Tr(F_MAGNET), &c.ballMagnet);
+            Check(Tr(F_FOLLOW), &c.followBall);
             EndPanel();
         });
 }
 
-inline void PageTrigger(float avail) {
-    State& s = S();
+inline void PageOffline(float avail) {
+    Pes::Cfg& c = Pes::gCfg;
     TwoCols(avail,
         [&](float w) {
-            BeginPanel("TRIGGER", w);
-            Check("Enable Trigger", &s.triggerEnable);
-            SliderRow("Delay", &s.triggerDelay, 0.f, 200.f, "%.0f ms");
+            BeginPanel(Tr(P_RESOURCES), w);
+            if (ActionButton(Tr(A_COINS_10K), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_COINS_10K);
+            if (ActionButton(Tr(A_COINS_99K), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_COINS_99K);
+            EndPanel();
+
+            BeginPanel(Tr(P_MATCH_TOOLS), w);
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%d : %d", Pes::HomeScore(), Pes::AwayScore());
+            ImGui::TextColored(kMuted, "%s", buf);
+            if (ActionButton(Tr(A_APPLY_SCORE), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_APPLY_SCORE);
+            if (ActionButton(Tr(A_END_MATCH), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_END_MATCH);
+            if (ActionButton(Tr(A_RESULT_WIN), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_RESULT_WIN);
             EndPanel();
         },
         [&](float w) {
-            BeginPanel("BHOP", w);
-            Check("Enable Bhop", &s.bhopEnable);
-            Check("Auto Strafe", &s.autoStrafe);
+            BeginPanel(Tr(P_CONSOLE), w);
+            if (Check(Tr(C_GOD), &c.god))                 Pes::Post(Pes::ACT_GOD);
+            if (Check(Tr(C_FLY), &c.fly))                 Pes::Post(Pes::ACT_FLY);
+            if (Check(Tr(C_GHOST), &c.ghost))             Pes::Post(Pes::ACT_GHOST);
+            if (Check(Tr(C_PLAYERSONLY), &c.playersOnly)) Pes::Post(Pes::ACT_PLAYERS_ONLY);
+            float gap = ImGui::GetStyle().ItemSpacing.x;
+            float bw = floorf((ImGui::GetContentRegionAvail().x - 2.f * gap) / 3.f);
+            if (ActionButton(Tr(C_SLOMO_SLOW), ImVec2(bw, U(30.f)))) Pes::Post(Pes::ACT_SLOMO_SLOW);
+            ImGui::SameLine();
+            if (ActionButton(Tr(C_SLOMO_NORMAL), ImVec2(bw, U(30.f)))) Pes::Post(Pes::ACT_SLOMO_NORMAL);
+            ImGui::SameLine();
+            if (ActionButton(Tr(C_SLOMO_FAST), ImVec2(bw, U(30.f)))) Pes::Post(Pes::ACT_SLOMO_FAST);
+            if (ActionButton(Tr(C_UNLOCK), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_UNLOCK);
+            if (ActionButton(Tr(C_RESET), ImVec2(-1, U(34.f)))) Pes::Post(Pes::ACT_RESET);
             EndPanel();
         });
 }
 
-inline void PageHud(float avail) {
-    State& s = S();
+inline void PageEsp(float avail) {
+    Pes::Cfg& c = Pes::gCfg;
     TwoCols(avail,
         [&](float w) {
-            BeginPanel("HUD WIDGETS", w);
-            Check("Watermark", &s.hudWatermark);
-            Check("Keybind List", &s.hudKeybinds);
-            Check("Spectator List", &s.hudSpectators);
+            BeginPanel(Tr(P_ESP), w);
+            Check(Tr(E_BOX), &c.espBoxes);
+            Check(Tr(E_BALL), &c.espBall);
+            Check(Tr(E_INFO), &c.espInfo);
+            SliderRow(Tr(SL_SCALE), &c.espScaleAdj, 0.5f, 2.0f, "%.2fx");
+            NoteText(Tr(H_ESP_SCALE));
             EndPanel();
         },
         [&](float w) {
-            BeginPanel("LAYOUT", w);
-            SliderRow("HUD Scale", &s.hudScale, 0.5f, 2.f, "%.2fx");
+            BeginPanel(Tr(P_STATUS), w);
+            ImGui::TextColored(kMuted, "%s: %d", Tr(E_TARGETS), Pes::EspCount());
             EndPanel();
         });
 }
@@ -512,19 +1688,58 @@ inline void PageSettings(float avail) {
     State& s = S();
     TwoCols(avail,
         [&](float w) {
-            BeginPanel("SETTINGS", w);
-            Check("Show Top Pill", &s.showPill);
-            Check("Save Config On Exit", &s.saveOnExit);
-            SliderRow("Menu Opacity", &s.menuAlpha, 0.4f, 1.f, "%.2f");
-            if (ActionButton("Hide Menu", ImVec2(-1, U(34.f)))) s.open = false;
+            BeginPanel(Tr(P_LANG), w);
+            const char* items[2] = { "English", g_thaiOK ? "ไทย" : "Thai (no font)" };
+            if (ComboRow(Tr(S_LANG), &s.lang, items, 2)) SaveLang();
+            if (!g_thaiOK) NoteText(kText[H_THAI_MISSING][0]);
+            EndPanel();
+
+            BeginPanel(Tr(P_MENU), w);
+            Check(Tr(S_PILL), &s.showPill);
+            SliderRow(Tr(SL_ALPHA), &s.menuAlpha, 0.4f, 1.f, "%.2f");
+            if (ActionButton(Tr(S_HIDE), ImVec2(-1, U(34.f)))) s.open = false;
             EndPanel();
         },
         [&](float w) {
-            BeginPanel("ABOUT", w);
-            ImGui::TextColored(kMuted, "ARSS Radar UI");
-            ImGui::TextColored(kMuted, "ImGui + Metal / iOS dylib");
+            BeginPanel(Tr(P_STATUS), w);
+            StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
+            StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
+            StatusLine(Tr(ST_BALL), Pes::HasBall());
+            EndPanel();
+
+            BeginPanel(Tr(P_ABOUT), w);
+            ImGui::TextColored(kMuted, "%s", Tr(ABOUT_1));
+            ImGui::TextColored(kMuted, "%s", Tr(ABOUT_2));
             EndPanel();
         });
+}
+
+// ---------------- ESP overlay (drawn on the background list, touches pass through) ----------------
+inline void DrawEsp() {
+    Pes::Cfg& c = Pes::gCfg;
+    if (!Pes::EspEnabled()) return;
+    Pes::EspItem items[64];
+    int n = Pes::CopyEsp(items, 64);
+    if (n <= 0) return;
+    float sc = (g_gameScale > 0.f ? g_gameScale : 2.f) / ImMax(c.espScaleAdj, 0.1f);   // pixels -> points
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    float fs = ImGui::GetFontSize() * 0.9f;
+    const ImU32 red = IM_COL32(255, 60, 60, 255), yel = IM_COL32(255, 220, 40, 255);
+    for (int i = 0; i < n; i++) {
+        const Pes::EspItem& it = items[i];
+        float x = it.x / sc, y = it.y / sc, hh = it.h / sc;
+        if (it.kind == 2) {                                   // ball
+            float r = ImMax(4.f, hh * 0.5f);
+            if (c.espBall) dl->AddCircle(ImVec2(x, y - r), r, yel, 16, 1.5f);
+            if (c.espInfo) dl->AddText(font, fs, ImVec2(x - r, y - r * 2.f - fs - 2.f), yel, it.label);
+        } else {                                              // player: x = centre, y = feet
+            float w = ImMax(14.f, hh * 0.45f);
+            ImVec2 a(x - w * 0.5f, y - hh), b(x + w * 0.5f, y);
+            if (c.espBoxes) dl->AddRect(a, b, red, 0.f, 0, 1.5f);
+            if (c.espInfo)  dl->AddText(font, fs, ImVec2(a.x, a.y - fs - 2.f), red, it.label);
+        }
+    }
 }
 
 // ---------------- top-center pill: [avatar] . A . B  (tap = open/close menu) ----------------
@@ -622,6 +1837,10 @@ inline int    g_lastTab = -1;
 inline bool   g_resetScroll = false;
 inline float  g_indIdx = 0.f;           // sliding tab highlight (in tab units)
 inline bool   g_indInit = false;
+inline bool   g_dragging = false;
+inline ImVec2 g_dragOff = ImVec2(0, 0);
+inline ImVec2 g_lastDrawPos = ImVec2(0, 0);
+inline float  g_lastMw = 0.f;
 
 inline void Draw() {
     ImGuiIO& io = ImGui::GetIO();
@@ -632,6 +1851,10 @@ inline void Draw() {
     g_sliderLock = false;
     g_panelIdx = 0;
 
+    // live numbers for the pill + ESP overlay (these run even while the menu is closed)
+    s.countA = Pes::ActiveCount();
+    s.countB = Pes::EspCount();
+    DrawEsp();
     float top = DrawPill();
     top = (top > 0.f) ? top + U(6.f) : U(10.f);
 
@@ -639,7 +1862,7 @@ inline void Draw() {
     float tgt = s.open ? 1.f : 0.f;
     if (g_openT < tgt)      g_openT = fminf(tgt, g_openT + dt / 0.34f);
     else if (g_openT > tgt) g_openT = fmaxf(tgt, g_openT - dt / 0.20f);
-    g_fast = s.open || g_openT > 0.001f || g_tabT < 1.f;
+    g_fast = s.open || g_openT > 0.001f || g_tabT < 1.f || Pes::EspEnabled();
     if (g_openT <= 0.001f) return;
     float alpha = EaseOut(g_openT);
     float eb = s.open ? EaseBack(g_openT) : EaseOut(g_openT);
@@ -651,17 +1874,33 @@ inline void Draw() {
     float mw = fminf(U(720.f), io.DisplaySize.x - U(20.f));
     float mh = fminf(U(430.f), io.DisplaySize.y - top - U(10.f));
 
-    if (!g_posInit) { g_pos = ImVec2((io.DisplaySize.x - mw) * 0.5f, top); g_posInit = true; }
+    if (!g_posInit) { g_pos = ImVec2((io.DisplaySize.x - mw) * 0.5f, top); g_posInit = true; g_lastDrawPos = g_pos; }
+
+    // drag the whole window by its header (raw touch, independent of ImGui item state)
+    if (g_openT > 0.5f) {
+        const float hh = U(58.f);
+        if (ImGui::IsMouseClicked(0)) {
+            ImVec2 m = io.MousePos, a = g_lastDrawPos;
+            bool inHeader = m.x >= a.x && m.x <= a.x + g_lastMw && m.y >= a.y && m.y <= a.y + hh;
+            bool onSwitch = m.x >= a.x + g_lastMw - U(14.f + 54.f + 6.f);
+            if (inHeader && !onSwitch) { g_dragging = true; g_dragOff = m - g_pos; }
+        }
+        if (g_dragging) {
+            if (io.MouseDown[0]) g_pos = io.MousePos - g_dragOff;
+            else g_dragging = false;
+        }
+    }
     g_pos.x = ImClamp(g_pos.x, -mw + U(90.f), io.DisplaySize.x - U(90.f));
     g_pos.y = ImClamp(g_pos.y, 0.f, io.DisplaySize.y - U(40.f));
     ImVec2 drawPos(g_pos.x, g_pos.y - (1.f - eb) * U(26.f));
+    g_lastDrawPos = drawPos; g_lastMw = mw;
 
     // soft purple glow behind the window
     {
         ImDrawList* bgd = ImGui::GetBackgroundDrawList();
-        for (int i = 0; i < 6; i++) {
-            float ex = U(3.f) * (float)(i + 1);
-            int al = (int)(14.f * (1.f - (float)i / 6.f) * alpha);
+        for (int i = 0; i < 4; i++) {
+            float ex = U(4.f) * (float)(i + 1);
+            int al = (int)(16.f * (1.f - (float)i / 4.f) * alpha);
             bgd->AddRectFilled(ImVec2(drawPos.x - ex, drawPos.y - ex), ImVec2(drawPos.x + mw + ex, drawPos.y + mh + ex),
                                IM_COL32(100, 60, 255, al), U(16.f) + ex);
         }
@@ -687,7 +1926,6 @@ inline void Draw() {
     ImGui::SetCursorPos(ImVec2(0, 0));
     ImGui::SetNextItemAllowOverlap();
     ImGui::InvisibleButton("##drag", ImVec2(ws.x, headerH));
-    if (ImGui::IsItemActive()) g_pos += io.MouseDelta;
 
     // logo + title
     {
@@ -702,21 +1940,29 @@ inline void Draw() {
     }
     ImGui::SetCursorPos(ImVec2(U(60.f), U(11.f)));
     ImGui::SetWindowFontScale(1.15f);
-    ImGui::TextUnformatted("Any ^-^");
+    ImGui::TextUnformatted("PES Trainer");
     ImGui::SetWindowFontScale(0.72f);
     ImGui::SetCursorPos(ImVec2(U(60.f), U(35.f)));
-    ImGui::TextColored(kMuted, "CS2 ARSS RADAR");
+    ImGui::TextColored(kMuted, "%s", Tr(APP_SUB));
     ImGui::SetWindowFontScale(1.0f);
 
-    // Anti-OBS
+    // language quick switch (EN / TH)
     {
-        float swW = U(44.f), swH = U(22.f);
-        float swX = ws.x - swW - U(14.f);
-        float tw = ImGui::CalcTextSize("Anti-OBS").x;
-        ImGui::SetCursorPos(ImVec2(swX - U(8.f) - tw, (headerH - ImGui::GetTextLineHeight()) * 0.5f));
-        ImGui::TextColored(ImVec4(0.85f, 0.85f, 0.92f, 1), "Anti-OBS");
-        ImGui::SetCursorPos(ImVec2(swX, (headerH - swH) * 0.5f));
-        Switch("##antiobs", &s.antiOBS);
+        float bw = U(54.f), bh = U(26.f);
+        ImVec2 bp(wp.x + ws.x - bw - U(14.f), wp.y + (headerH - bh) * 0.5f);
+        ImGui::SetCursorScreenPos(bp);
+        bool tap = ImGui::InvisibleButton("##lang", ImVec2(bw, bh));
+        float pr = Anim(ImGui::GetItemID() ^ 0xC33u, ImGui::IsItemActive() ? 1.f : 0.f, 22.f);
+        dl->AddRectFilled(bp, ImVec2(bp.x + bw, bp.y + bh),
+            ImGui::GetColorU32(ImLerp(ImVec4(0.115f, 0.105f, 0.185f, 1.f), kAccent, pr)), bh * 0.5f);
+        dl->AddRect(bp, ImVec2(bp.x + bw, bp.y + bh), Al(IM_COL32(124, 77, 255, 150)), bh * 0.5f, 0, 1.f);
+        const char* lbl = (s.lang == 1 && g_thaiOK) ? "TH" : "EN";
+        ImVec2 ts = ImGui::CalcTextSize(lbl);
+        dl->AddText(ImVec2(bp.x + (bw - ts.x) * 0.5f, bp.y + (bh - ts.y) * 0.5f), Al(IM_COL32(245, 245, 255, 255)), lbl);
+        if (tap) {
+            s.lang = (s.lang == 1) ? 0 : (g_thaiOK ? 1 : 0);
+            SaveLang();
+        }
     }
 
     // header line + moving shimmer
@@ -734,9 +1980,13 @@ inline void Draw() {
     // sidebar (touch-scroll + sliding highlight)
     const float sideW = U(150.f), pad = U(14.f);
     ImGui::SetCursorPos(ImVec2(pad, headerH + U(14.f)));
+    {
+        ImVec2 r0(wp.x + pad, wp.y + headerH + U(14.f));
+        TouchScrollUpdate(g_scrSide, r0, ImVec2(r0.x + sideW, r0.y + ws.y - headerH - U(28.f)));
+    }
     ImGui::BeginChild("##side", ImVec2(sideW, ws.y - headerH - U(28.f)), false,
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    TouchScroll(g_scrSide);
+    TouchScrollBegin(g_scrSide);
     {
         const float bh = U(38.f);
         ImVec2 org = ImGui::GetCursorScreenPos();
@@ -748,7 +1998,7 @@ inline void Draw() {
         ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(org.x, y), ImVec2(org.x + wdt, y + bh),
                                                   ImGui::GetColorU32(kAccent), U(10.f));
     }
-    static const char* tabs[] = {"RADAR", "TRIGGER & BHOP", "HUD WIDGETS", "SETTINGS / MISC"};
+    const char* tabs[4] = { Tr(TAB_ONLINE), Tr(TAB_OFFLINE), Tr(TAB_ESP), Tr(TAB_SETTINGS) };
     for (int i = 0; i < 4; i++)
         if (TabButton(tabs[i], s.tab == i, ImVec2(-1, U(38.f)))) s.tab = i;
     ScrollIndicator(g_scrSide);
@@ -758,16 +2008,20 @@ inline void Draw() {
     float cx0 = pad + sideW + U(10.f);
     ImGui::SetCursorPos(ImVec2(cx0, headerH + U(14.f)));
     float cw = ws.x - cx0 - pad;
+    if (g_resetScroll) { g_scrContent.scroll = 0.f; g_scrContent.vel = 0.f; g_resetScroll = false; }
+    {
+        ImVec2 r0(wp.x + cx0, wp.y + headerH + U(14.f));
+        TouchScrollUpdate(g_scrContent, r0, ImVec2(r0.x + cw, r0.y + ws.y - headerH - U(28.f)));
+    }
     ImGui::BeginChild("##content", ImVec2(cw, ws.y - headerH - U(28.f)), false,
                       ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    TouchScroll(g_scrContent);
-    if (g_resetScroll) { ImGui::SetScrollY(0.f); g_scrContent.vel = 0.f; g_resetScroll = false; }
+    TouchScrollBegin(g_scrContent);
 
     float avail = ImGui::GetContentRegionAvail().x - U(6.f);
     switch (s.tab) {
-        case 0: PageRadar(avail);     break;
-        case 1: PageTrigger(avail);   break;
-        case 2: PageHud(avail);       break;
+        case 0: PageOnline(avail);    break;
+        case 1: PageOffline(avail);   break;
+        case 2: PageEsp(avail);       break;
         default: PageSettings(avail); break;
     }
     ImGui::Dummy(ImVec2(0, U(10.f)));
@@ -1073,6 +2327,7 @@ static const char *kLogoB64 =
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
+    io.ConfigInputTrickleEventQueue = false;   // no 1-frame delay between touch pos and press
 
     CGFloat sc = UIScreen.mainScreen.nativeScale;
     const char *fonts[] = {
@@ -1093,9 +2348,41 @@ static const char *kLogoB64 =
         ImFontConfig cfg; cfg.SizePixels = 15.0f * sc * ArssMenu::kS;
         io.Fonts->AddFontDefault(&cfg);
     }
+
+    // Thai glyphs: merge a Thai-capable font into the base font.
+    // A file you provide wins (Documents/ArssThai.ttf or ArssThai.ttf inside the app bundle);
+    // otherwise the system Thai fonts are tried. If none loads, the menu simply stays in English.
+    {
+        static const ImWchar thaiRange[] = { 0x0E01, 0x0E5B, 0 };
+        NSMutableArray<NSString *> *cands = [NSMutableArray array];
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docs) [cands addObject:[docs stringByAppendingPathComponent:@"ArssThai.ttf"]];
+        NSString *res = [NSBundle.mainBundle pathForResource:@"ArssThai" ofType:@"ttf"];
+        if (res) [cands addObject:res];
+        [cands addObjectsFromArray:@[
+            @"/var/jb/Library/Application Support/ArssMenu/ArssThai.ttf",
+            @"/Library/Application Support/ArssMenu/ArssThai.ttf",
+            @"/System/Library/Fonts/LanguageSupport/Thonburi.ttc",
+            @"/System/Library/Fonts/Core/Thonburi.ttc",
+            @"/System/Library/Fonts/LanguageSupport/Ayuthaya.ttf",
+            @"/System/Library/Fonts/LanguageSupport/Krungthep.ttf",
+        ]];
+        for (NSString *p in cands) {
+            const char *path = p.fileSystemRepresentation;
+            FILE *f = fopen(path, "rb");
+            if (!f) continue;
+            fclose(f);
+            ImFontConfig mc; mc.MergeMode = true; mc.PixelSnapH = true;
+            if (io.Fonts->AddFontFromFileTTF(path, 15.0f * sc * ArssMenu::kS, &mc, thaiRange)) {
+                ArssMenu::g_thaiOK = true;
+                break;
+            }
+        }
+    }
     io.FontGlobalScale = 1.0f / sc;
 
     ArssMenu::ApplyStyle();
+    ArssMenu::LoadLang();
     ImGui_ImplMetal_Init(dev);
 
     // load embedded logo into a Metal texture
@@ -1121,6 +2408,8 @@ static const char *kLogoB64 =
     io.DisplaySize = ImVec2(view.bounds.size.width, view.bounds.size.height);
     io.DisplayFramebufferScale = ImVec2(sc, sc);
     ArssMenu::g_safeTop = (float)view.safeAreaInsets.top;
+    static int sFrame = 0;
+    if ((sFrame++ % 120) == 0) ArssMenu::g_gameScale = PesGameScale();   // game view pixels per point
 
     // animating / menu open: 60fps, only pill showing: 30fps (saves battery)
     NSInteger want = ArssMenu::g_fast ? 60 : 30;
@@ -1172,6 +2461,16 @@ static const char *kLogoB64 =
 
 static ArssWindow *gWindow = nil;
 
+// pixels-per-point of the game's own view: ProjectWorldLocationToScreen returns viewport pixels
+static float PesGameScale() {
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w == gWindow || w.hidden) continue;
+        UIView *v = w.rootViewController.view;
+        if (v && v.contentScaleFactor > 0) return (float)v.contentScaleFactor;
+    }
+    return (float)UIScreen.mainScreen.nativeScale;
+}
+
 static void ArssStart(int attempt) {
     UIWindowScene *scene = nil;
     for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
@@ -1199,8 +2498,21 @@ static void ArssStart(int attempt) {
     gWindow.hidden = NO;
 }
 
+// The engine tick normally runs on the game thread (FOV hook). When that hook is silent
+// (menus, loading screens) this timer keeps the cheats / queued actions alive from the main thread.
+static void PesStartFallbackTimer() {
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+        @autoreleasepool {
+            if (!Pes::HookTickAlive()) Pes::TickFallback();
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+}
+
 __attribute__((constructor)) static void ArssInit() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        Pes::StartEngine();
+        PesStartFallbackTimer();
         ArssStart(0);
     });
 }
