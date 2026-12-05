@@ -22,9 +22,15 @@
 // substrate is resolved at runtime (dlsym) so the dylib has no hard dependency on it:
 // sideloaded devices without CydiaSubstrate/ElleKit still launch the game, hooks are just skipped.
 typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+static bool gSubstrateFound = false;   // MSHookFunction resolved at runtime
+static int  gHooksOK = 0, gHooksTried = 0;   // hooks whose trampoline was actually installed
 static void PesHookFunction(void *symbol, void *replace, void **result) {
     static MSHookFunction_t fn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
-    if (fn) fn(symbol, replace, result);
+    gSubstrateFound = (fn != nullptr);
+    gHooksTried++;
+    if (!fn) return;
+    fn(symbol, replace, result);
+    if (result && *result) gHooksOK++;
 }
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -1709,6 +1715,9 @@ inline void PageSettings(float avail) {
         },
         [&](float w) {
             BeginPanel(Tr(P_STATUS), w);
+            StatusLine("Substrate (MSHookFunction)", gSubstrateFound);
+            StatusLine("Hooks installed", gHooksOK > 0 && gHooksOK == gHooksTried);
+            StatusLine("Game tick (hook alive)", Pes::HookTickAlive());
             StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
             StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
             StatusLine(Tr(ST_BALL), Pes::HasBall());
