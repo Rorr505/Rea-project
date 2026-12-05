@@ -248,6 +248,7 @@ static int      gCharCount = 0;
 
 static std::atomic<double> gLastHookTick{0.0};
 static std::atomic<bool>   gTickBusy{false};
+static std::atomic<bool>   gScannerOn{false};   // a background thread owns RefreshObjects (the heavy scans)
 static std::atomic<int>    gTickCount{0};      // diagnostics: CheatTick runs that got past the start-up delay
 
 static inline double NowSec()
@@ -305,10 +306,8 @@ static bool ReadName(int32_t idx, std::string& out)
     int32_t block = idx >> 16;
     int32_t off   = idx & 0xFFFF;
     if (block > 4095) return false;
-    FNameEntry** blocks = nullptr;
-    if (!SafeRead(&gNames->Blocks, &blocks, sizeof(blocks)) || !blocks) return false;
     FNameEntry* base = nullptr;
-    if (!SafeRead(blocks + block, &base, sizeof(base)) || !base) return false;
+    if (!SafeRead((const u8*)gNames + 0xD0 + (size_t)block * sizeof(void*), &base, sizeof(base)) || !base) return false;
     u8* e = (u8*)base + (size_t)off * 2;
     uint16_t h = 0;
     if (!SafeRead(e, &h, sizeof(h))) return false;
@@ -1153,7 +1152,7 @@ static void CheatTick()
     static double nextRefresh = 0;
     if (now >= nextRefresh) {
         nextRefresh = now + 0.25;
-        RefreshObjects(now);
+        if (!gScannerOn.load()) RefreshObjects(now);   // else the scanner thread does it
         SyncFreeze();
         ApplyScoreLockNoHook();
         ApplyTimeNoHook();
@@ -1186,6 +1185,20 @@ inline void TickFallback()
     CheatTick();
     gTickBusy.store(false);
 }
+
+// runs on its own thread: finds the classes / player / ball without ever stalling the game thread
+inline void ScannerTick()
+{
+    static double t0 = 0;
+    double now = NowSec();
+    if (t0 == 0) t0 = now;
+    if (now - t0 < 10.0 || !gObjects || !gNames) return;
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    RefreshObjects(now);
+    busy.store(false);
+}
+inline void ScannerEnable() { gScannerOn.store(true); }
 
 static void InstallHooks()
 {
@@ -2911,9 +2924,21 @@ static void PesWipeLocalData() {
     exit(0);
 }
 
+static void PesStartScanner() {
+    static dispatch_source_t timer = nil;
+    Pes::ScannerEnable();
+    dispatch_queue_t q = dispatch_queue_create("pes.scan", DISPATCH_QUEUE_SERIAL);
+    dispatch_set_target_queue(q, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { Pes::ScannerTick(); } });
+    dispatch_resume(timer);
+}
+
 __attribute__((constructor)) static void ArssInit() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         Pes::StartEngine();
+        PesStartScanner();
 #if PES_FALLBACK_TICK
         PesStartFallbackTimer();
 #endif
