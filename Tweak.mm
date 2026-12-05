@@ -12,6 +12,18 @@
 //         needs Dear ImGui (imgui.cpp/draw/tables/widgets + imgui_impl_metal.mm)
 //         and libsubstrate (MSHookFunction).
 // ============================================================
+// ---- crash bisect switches (change, rebuild, test) ----
+// PES_HOOK_MASK: one bit per hook, in InstallHooks() order:
+//  bit0 GetMaxSpeed  bit1 SetStamina  bit2 GetStamina  bit3 MatchGetScore  bit4 SetHome  bit5 SetAway
+//  bit6 GameScoreGet bit7 GameScoreRate bit8 WorldSettings bit9 FOV(game tick) bit10..13 QTE
+// 0x200 = only the FOV hook (the tick source). Add bits back one by one to find the one that crashes.
+#ifndef PES_HOOK_MASK
+#define PES_HOOK_MASK 0x200u
+#endif
+// 1 = also tick from the main thread (needed when the FOV hook is off, but can race with the game thread)
+#ifndef PES_FALLBACK_TICK
+#define PES_FALLBACK_TICK 0
+#endif
 #ifndef IMGUI_DEFINE_MATH_OPERATORS
 #define IMGUI_DEFINE_MATH_OPERATORS
 #endif
@@ -1058,7 +1070,9 @@ static void InstallHooks()
     static bool done = false;
     if (done || !gImageBase) return;
     done = true;
-    #define HOOK(FA, HK, ORIG) PesHookFunction((void*)Addr(FA), (void*)HK, (void**)&ORIG)
+    unsigned hookIdx = 0;
+    #define HOOK(FA, HK, ORIG) do { unsigned bit_ = 1u << (hookIdx++); \
+        if (PES_HOOK_MASK & bit_) PesHookFunction((void*)Addr(FA), (void*)HK, (void**)&ORIG); } while (0)
     HOOK(FA_GetMaxSpeed,           Hook_GetMaxSpeed,           orig_GetMaxSpeed);
     HOOK(FA_SetStaminaGauge,       Hook_SetStaminaGauge,       orig_SetStaminaGauge);
     HOOK(FA_GetStaminaGauge,       Hook_GetStaminaGauge,       orig_GetStaminaGauge);
@@ -2528,7 +2542,9 @@ static void PesStartFallbackTimer() {
 __attribute__((constructor)) static void ArssInit() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         Pes::StartEngine();
-        PesStartFallbackTimer();   // main-thread tick: the only tick source when hooks are unavailable (no substrate / no JIT)
+#if PES_FALLBACK_TICK
+        PesStartFallbackTimer();
+#endif
         ArssStart(0);
     });
 }
