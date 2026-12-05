@@ -157,7 +157,7 @@ enum : uint64_t {
     GOBJECTS_ADDR          = 0x107A48340ULL,
     GNAMES_ADDR            = 0x107430540ULL,
 
-    FA_ProcessEvent        = 0x101BC20C8,  // UObject::ProcessEvent (Basic.hpp)
+    FA_ProcessEvent        = 0x101CBA0C8,  // UObject::ProcessEvent (Basic.hpp 0x101BC20C8 + 0xF8000 slide of the dump)
     FA_GetMaxSpeed         = 0x103551790,  // UMovementComponent::GetMaxSpeed() const
     FA_GetStaminaGauge     = 0x10159136C,  // UUEMenuPlayEnvSettings::GetStaminaGauge(int32&, bool)
     FA_SetStaminaGauge     = 0x1015912E4,  // UUEMenuPlayEnvSettings::SetStaminaGauge(bool)
@@ -2849,10 +2849,13 @@ static void PesStartFallbackTimer() {
     dispatch_resume(timer);
 }
 
-// The overlay stays visible on the device; the checkbox only switches the secure canvas on/off.
+// The overlay always stays visible on the device. The secure canvas (which keeps it out of captures)
+// is switched on only while the screen is being recorded or mirrored (UIScreen.isCaptured), so a plain
+// screenshot taken outside a recording still shows the menu.
 static void PesApplyCaptureState() {
     if (!gSecureField) return;
-    if (gSecureField.secureTextEntry != gHideOnCapture) gSecureField.secureTextEntry = gHideOnCapture;
+    BOOL want = gHideOnCapture && UIScreen.mainScreen.isCaptured;
+    if (gSecureField.secureTextEntry != want) gSecureField.secureTextEntry = want;
     if (gWindow && gWindow.hidden) gWindow.hidden = NO;
 }
 
@@ -2861,7 +2864,7 @@ static void PesStartCaptureWatch() {
                                                       object:nil
                                                        queue:NSOperationQueue.mainQueue
                                                   usingBlock:^(NSNotification *n) { PesApplyCaptureState(); }];
-    NSTimer *t = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.15 repeats:YES block:^(NSTimer *timer) {
         PesApplyCaptureState();
     }];
     [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
