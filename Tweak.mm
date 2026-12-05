@@ -18,6 +18,7 @@
 #import <UIKit/UIKit.h>
 #import <MetalKit/MetalKit.h>
 #import <Foundation/Foundation.h>
+#import <dlfcn.h>
 // substrate is resolved at runtime (dlsym) so the dylib has no hard dependency on it:
 // sideloaded devices without CydiaSubstrate/ElleKit still launch the game, hooks are just skipped.
 typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
