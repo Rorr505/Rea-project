@@ -303,20 +303,26 @@ static bool ReadName(int32_t idx, std::string& out)
     if (!gNames || idx < 0) return false;
     int32_t block = idx >> 16;
     int32_t off   = idx & 0xFFFF;
-    if (!gNames->Blocks || block > 4095) return false;
-    FNameEntry* base = gNames->Blocks[block];
-    if (!base) return false;
+    if (block > 4095) return false;
+    FNameEntry** blocks = nullptr;
+    if (!SafeRead(&gNames->Blocks, &blocks, sizeof(blocks)) || !blocks) return false;
+    FNameEntry* base = nullptr;
+    if (!SafeRead(blocks + block, &base, sizeof(base)) || !base) return false;
     u8* e = (u8*)base + (size_t)off * 2;
-    uint16_t h = *(uint16_t*)e;
+    uint16_t h = 0;
+    if (!SafeRead(e, &h, sizeof(h))) return false;
     bool wide = (h & 1) != 0;
     int  len  = h >> 6;
     if (len <= 0 || len > 512) return false;
     out.clear();
     if (wide) {
-        uint16_t* s = (uint16_t*)(e + 2);
-        for (int i = 0; i < len; i++) out.push_back(s[i] < 0x80 ? (char)s[i] : '?');
+        uint16_t tmp[512];
+        if (!SafeRead(e + 2, tmp, (size_t)len * 2)) return false;
+        for (int i = 0; i < len; i++) out.push_back(tmp[i] < 0x80 ? (char)tmp[i] : '?');
     } else {
-        out.assign((const char*)(e + 2), (size_t)len);
+        char tmp[512];
+        if (!SafeRead(e + 2, tmp, (size_t)len)) return false;
+        out.assign(tmp, (size_t)len);
     }
     return true;
 }
@@ -348,10 +354,17 @@ static bool EndsWith(const std::string& s, const char* suf)
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+// copy of an object's header read through the kernel: never faults, even on a stale pointer
+static inline bool ObjHdr(const UObject* o, UObject& h)
+{
+    return o && SafeRead(o, &h, sizeof(UObject));
+}
+
 static bool ClassNameOf(UObject* o, std::string& out)
 {
-    UObject* c = o ? (UObject*)o->ClassPrivate : nullptr;
-    return c && ReadName(c->NamePrivate.ComparisonIndex, out);
+    UObject h, ch;
+    if (!ObjHdr(o, h) || !h.ClassPrivate || !ObjHdr((UObject*)h.ClassPrivate, ch)) return false;
+    return ReadName(ch.NamePrivate.ComparisonIndex, out);
 }
 
 // One pass over GObjects resolves every missing class (a full scan is expensive).
@@ -368,7 +381,8 @@ static void ResolveClasses(ClassTarget* t, int n)
         FUObjectItem* it = ItemAt(i);
         if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
         UObject* o = it->Object;
-        if (!ReadName(o->NamePrivate.ComparisonIndex, nm)) continue;
+        UObject oh;
+        if (!ObjHdr(o, oh) || !ReadName(oh.NamePrivate.ComparisonIndex, nm)) continue;
         bool any = false;
         for (int k = 0; k < n; k++) if (!*t[k].slot && EndsWith(nm, t[k].name)) { any = true; break; }
         if (!any) continue;
@@ -389,8 +403,10 @@ static UObject* FindInstanceOfClass(UObject* cls)
         FUObjectItem* it = ItemAt(i);
         if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
         UObject* o = it->Object;
-        if (o->ClassPrivate != (void*)cls) continue;
-        if (o->ObjectFlags & RF_ClassDefaultObj) continue;   // skip Default__ objects
+        UObject oh;
+        if (!ObjHdr(o, oh)) continue;
+        if (oh.ClassPrivate != (void*)cls) continue;
+        if (oh.ObjectFlags & RF_ClassDefaultObj) continue;   // skip Default__ objects
         return o;
     }
     return nullptr;
@@ -407,12 +423,15 @@ static UObject* FindPlayerController()
         FUObjectItem* it = ItemAt(i);
         if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
         UObject* o = it->Object;
-        void* cls = o->ClassPrivate;
-        if (!cls || (o->ObjectFlags & RF_ClassDefaultObj)) continue;
+        UObject oh;
+        if (!ObjHdr(o, oh)) continue;
+        void* cls = oh.ClassPrivate;
+        if (!cls || (oh.ObjectFlags & RF_ClassDefaultObj)) continue;
         auto f = isPC.find(cls);
         bool pc;
         if (f == isPC.end()) {
-            pc = ReadName(((UObject*)cls)->NamePrivate.ComparisonIndex, n) && EndsWith(n, "PlayerController");
+            UObject ch;
+            pc = ObjHdr((UObject*)cls, ch) && ReadName(ch.NamePrivate.ComparisonIndex, n) && EndsWith(n, "PlayerController");
             isPC[cls] = pc;
         } else pc = f->second;
         if (!pc) continue;
@@ -1121,6 +1140,9 @@ static void ApplyTimeNoHook()
 static void CheatTick()
 {
     double now = NowSec();
+    static double t0 = 0;
+    if (t0 == 0) t0 = now;
+    if (now - t0 < 10.0) return;           // let the game finish loading before touching its objects
     if (!gObjects || !gNames) {            // the engine may not be up yet: keep trying, once per second
         static double nextResolve = 0;
         if (now >= nextResolve) { nextResolve = now + 1.0; ResolveRuntime(); }
@@ -2772,12 +2794,16 @@ static void ArssStart(int attempt) {
 // The engine tick normally runs on the game thread (FOV hook). When that hook is silent
 // (menus, loading screens) this timer keeps the cheats / queued actions alive from the main thread.
 static void PesStartFallbackTimer() {
-    NSTimer *t = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *timer) {
+    static dispatch_source_t timer = nil;
+    dispatch_queue_t q = dispatch_queue_create("pes.tick", DISPATCH_QUEUE_SERIAL);
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
         @autoreleasepool {
             if (!Pes::HookTickAlive()) Pes::TickFallback();
         }
-    }];
-    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+    });
+    dispatch_resume(timer);
 }
 
 // The overlay stays visible on the device; the checkbox only switches the secure canvas on/off.
