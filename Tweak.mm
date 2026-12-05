@@ -414,11 +414,14 @@ static UObject* FindInstanceOfClass(UObject* cls)
 
 // Instances of any class whose name ends with "PlayerController" (class pointer -> bool is cached,
 // so we never read raw offsets on unrelated objects).
+static std::atomic<int> gDiagPCSeen{0}, gDiagPCPawn{0};   // diagnostics: PlayerController instances / ones with a valid pawn
+
 static UObject* FindPlayerController()
 {
     if (!gObjects) return nullptr;
     static std::unordered_map<void*, bool> isPC;
     std::string n;
+    int seen = 0, withPawn = 0;
     for (int32_t i = 0; i < gObjects->NumElements; i++) {
         FUObjectItem* it = ItemAt(i);
         if (!it || !it->Object || (it->Flags & kObjDeadMask)) continue;
@@ -435,12 +438,16 @@ static UObject* FindPlayerController()
             isPC[cls] = pc;
         } else pc = f->second;
         if (!pc) continue;
+        seen++;
         UObject* pawn = nullptr;
         if (!Rd(o, OFF_APlayerController_Pawn, pawn) || !IsValidObject(pawn)) continue;
+        withPawn++;
         void* mv = nullptr;
         if (!Rd(pawn, OFF_ACharacter_CharMovement, mv) || !mv) continue;
+        gDiagPCSeen = seen; gDiagPCPawn = withPawn;
         return o;
     }
+    gDiagPCSeen = seen; gDiagPCPawn = withPawn;
     return nullptr;
 }
 
@@ -493,7 +500,7 @@ static void RefreshObjects(double now)
     if (now >= nextClass && (!gClsBall || !gClsMatchData || !gClsPlayableMgr || !gClsEnvSettings)) {
         nextClass = now + 2.0;
         ClassTarget t[] = {
-            {"DBBall",                      &gClsBall,        nullptr},
+            {"PKR_DBBall",                  &gClsBall,        nullptr},
             {"MatchDataStore",              &gClsMatchData,   nullptr},
             {"PKR_PlayableCharacterManager",&gClsPlayableMgr, nullptr},
             {"UEMenuPlayEnvSettings",       &gClsEnvSettings, nullptr},
@@ -1337,6 +1344,11 @@ inline bool BaseOK()     { return gObjects && gImageBase && (uintptr_t)gObjects 
 inline int  TickCount()  { return gTickCount.load(); }
 inline int  ClsBits()    { return (gClsBall ? 1 : 0) | (gClsMatchData ? 2 : 0) | (gClsPlayableMgr ? 4 : 0) | (gClsEnvSettings ? 8 : 0); }
 inline bool HasCtrl()    { return gPlayerCtrl != nullptr; }
+inline int  DiagPCSeen() { return gDiagPCSeen.load(); }
+inline int  DiagPCPawn() { return gDiagPCPawn.load(); }
+inline bool HasMgr()     { return gPlayableMgr != nullptr; }
+inline int  CharCount()  { return (int)gCharCount; }
+inline bool HasBall()    { return gBall != nullptr; }
 
 // called from a main-thread timer: scans on a background queue, quickly at first, rarely once patched
 inline void PEHookRetry()
@@ -2018,6 +2030,7 @@ inline void PageSettings(float avail) {
             ImGui::TextColored(kMuted, "vtables %d / PE match %d / patched %d / idx 0x%x", Pes::VtTotal(), Pes::VtMatch(), Pes::PEPatched(), Pes::PEIdx());
             ImGui::TextColored(kMuted, "base %llx PE %llx slot %llx", Pes::ImgBase(), Pes::DiagPE(), Pes::DiagSlot());
             ImGui::TextColored(kMuted, "base ok %d / ticks %d / classes %d / ctrl %d", (int)Pes::BaseOK(), Pes::TickCount(), Pes::ClsBits(), (int)Pes::HasCtrl());
+            ImGui::TextColored(kMuted, "mgr %d / chars %d / ball %d / PC %d (pawn %d)", (int)Pes::HasMgr(), Pes::CharCount(), (int)Pes::HasBall(), Pes::DiagPCSeen(), Pes::DiagPCPawn());
             StatusLine("Game tick running", Pes::HookTickAlive());
             StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
             StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
