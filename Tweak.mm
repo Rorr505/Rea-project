@@ -1348,7 +1348,6 @@ inline int  DiagPCSeen() { return gDiagPCSeen.load(); }
 inline int  DiagPCPawn() { return gDiagPCPawn.load(); }
 inline bool HasMgr()     { return gPlayableMgr != nullptr; }
 inline int  CharCount()  { return (int)gCharCount; }
-inline bool HasBall()    { return gBall != nullptr; }
 
 // called from a main-thread timer: scans on a background queue, quickly at first, rarely once patched
 inline void PEHookRetry()
