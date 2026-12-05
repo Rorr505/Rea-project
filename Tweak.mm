@@ -248,6 +248,7 @@ static int      gCharCount = 0;
 
 static std::atomic<double> gLastHookTick{0.0};
 static std::atomic<bool>   gTickBusy{false};
+static std::atomic<int>    gTickCount{0};      // diagnostics: CheatTick runs that got past the start-up delay
 
 static inline double NowSec()
 {
@@ -1143,6 +1144,7 @@ static void CheatTick()
     static double t0 = 0;
     if (t0 == 0) t0 = now;
     if (now - t0 < 10.0) return;           // let the game finish loading before touching its objects
+    gTickCount++;
     if (!gObjects || !gNames) {            // the engine may not be up yet: keep trying, once per second
         static double nextResolve = 0;
         if (now >= nextResolve) { nextResolve = now + 1.0; ResolveRuntime(); }
@@ -1249,11 +1251,28 @@ static bool PatchPtr(uintptr_t slot, uintptr_t val)
 static std::unordered_map<uintptr_t, bool> gVtSeen;   // only touched by the scan block
 static std::atomic<int> gVtTotal{0}, gVtMatch{0};     // diagnostics: vtables scanned / slots equal to ProcessEvent
 
+static std::atomic<int>       gPEIdx{(int)PE_VTABLE_IDX};   // vtable slot of ProcessEvent (auto-corrected)
+static std::atomic<bool>      gPEIdxFound{false};
+static std::atomic<int>       gPEScanned{0};
+static std::atomic<uintptr_t> gDiagPE{0}, gDiagSlot{0};   // diagnostics for the status panel
+
+static inline uintptr_t StripFn(uintptr_t v)
+{
+#if __has_feature(ptrauth_calls)
+    return (uintptr_t)ptrauth_strip((void*)v, ptrauth_key_function_pointer);
+#else
+    return v;
+#endif
+}
+
 static int PatchProcessEventVtables()
 {
     if (!gObjects || !gImageBase) return 0;
     uintptr_t peAddr = Addr(FA_ProcessEvent);
+    gDiagPE = peAddr;
     if (!orig_PE) orig_PE = (PE_t)peAddr;
+    static int lastIdx = -1;
+    if (lastIdx != gPEIdx.load()) { gVtSeen.clear(); lastIdx = gPEIdx.load(); }   // index changed: look again
     int patched = 0;
     for (int32_t i = 0; i < gObjects->NumElements; i++) {
         FUObjectItem* it = ItemAt(i);
@@ -1265,13 +1284,27 @@ static int PatchProcessEventVtables()
         if (gVtSeen.find(vt) != gVtSeen.end()) continue;
         gVtSeen[vt] = true;
         gVtTotal++;
-        uintptr_t slot = vt + (uintptr_t)PE_VTABLE_IDX * sizeof(void*);
+        uintptr_t slot = vt + (uintptr_t)gPEIdx.load() * sizeof(void*);
         uintptr_t cur = 0;
         if (!SafeRead((void*)slot, &cur, sizeof(cur))) continue;
-#if __has_feature(ptrauth_calls)
-        cur = (uintptr_t)ptrauth_strip((void*)cur, ptrauth_key_function_pointer);
-#endif
-        if (cur != peAddr) continue;   // class overrides it: skip
+        cur = StripFn(cur);
+        if (!gDiagSlot.load()) gDiagSlot = cur;
+        if (cur != peAddr && !gPEIdxFound.load() && gPEScanned.load() < 400) {
+            gPEScanned++;
+            // the index from the dump may be off by a few: look for ProcessEvent's address in the first slots
+            for (int k = 0; k < 0x100; k++) {
+                uintptr_t v = 0;
+                if (!SafeRead((void*)(vt + (uintptr_t)k * sizeof(void*)), &v, sizeof(v))) break;
+                if (StripFn(v) == peAddr) {
+                    gPEIdx = k; gPEIdxFound = true;
+                    slot = vt + (uintptr_t)k * sizeof(void*);
+                    cur = peAddr;
+                    break;
+                }
+            }
+        }
+        if (cur != peAddr) continue;            // class overrides it: skip
+        gPEIdxFound = true;
         gVtMatch++;
         if (PatchPtr(slot, (uintptr_t)Hook_ProcessEvent)) patched++;
     }
@@ -1283,6 +1316,14 @@ static std::atomic<bool> gPEScanning{false};
 inline int PEPatched() { return gPEPatched.load(); }
 inline int VtTotal() { return gVtTotal.load(); }
 inline int VtMatch() { return gVtMatch.load(); }
+inline unsigned long long DiagPE()   { return (unsigned long long)gDiagPE.load(); }
+inline unsigned long long DiagSlot() { return (unsigned long long)gDiagSlot.load(); }
+inline unsigned long long ImgBase()  { return (unsigned long long)gImageBase; }
+inline int  PEIdx()      { return gPEIdx.load(); }
+inline bool BaseOK()     { return gObjects && gImageBase && (uintptr_t)gObjects == Addr(GOBJECTS_ADDR); }
+inline int  TickCount()  { return gTickCount.load(); }
+inline int  ClsBits()    { return (gClsBall ? 1 : 0) | (gClsMatchData ? 2 : 0) | (gClsPlayableMgr ? 4 : 0) | (gClsEnvSettings ? 8 : 0); }
+inline bool HasCtrl()    { return gPlayerCtrl != nullptr; }
 
 // called from a main-thread timer: scans on a background queue, quickly at first, rarely once patched
 inline void PEHookRetry()
@@ -1961,7 +2002,9 @@ inline void PageSettings(float avail) {
             StatusLine("Substrate (MSHookFunction)", gSubstrateFound);
             StatusLine("Hooks installed", gHooksOK > 0 && gHooksOK == gHooksTried);
             StatusLine("ProcessEvent tick patched", Pes::PEPatched() > 0);
-            ImGui::TextColored(kMuted, "vtables %d / PE match %d / patched %d", Pes::VtTotal(), Pes::VtMatch(), Pes::PEPatched());
+            ImGui::TextColored(kMuted, "vtables %d / PE match %d / patched %d / idx 0x%x", Pes::VtTotal(), Pes::VtMatch(), Pes::PEPatched(), Pes::PEIdx());
+            ImGui::TextColored(kMuted, "base %llx PE %llx slot %llx", Pes::ImgBase(), Pes::DiagPE(), Pes::DiagSlot());
+            ImGui::TextColored(kMuted, "base ok %d / ticks %d / classes %d / ctrl %d", (int)Pes::BaseOK(), Pes::TickCount(), Pes::ClsBits(), (int)Pes::HasCtrl());
             StatusLine("Game tick running", Pes::HookTickAlive());
             StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
             StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
