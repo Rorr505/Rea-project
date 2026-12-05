@@ -72,6 +72,10 @@ static void PesHookFunction(void *symbol, void *replace, void **result) {
 
 // defined near the bottom (needs the overlay window): pixel -> point scale of the game view
 static float PesGameScale();
+// wipes the game's local data (account) and closes the app - defined near the bottom
+static void PesWipeLocalData();
+// hide the overlay while the screen is being recorded / mirrored (screenshots still show it)
+static bool gHideOnCapture = true;
 
 // ============================================================
 //  1. ENGINE LAYER  (namespace Pes)
@@ -125,6 +129,7 @@ enum : uint32_t {
     OFF_APlayerController_Cheat   = 0x338,   // CheatManager
     OFF_ACharacter_CharMovement   = 0x288,
     OFF_ACharacter_JumpMaxCount   = 0x344,
+    OFF_CharMove_MaxWalkSpeed     = 0x18C,   // UCharacterMovementComponent::MaxWalkSpeed
     OFF_MoveComp_GravityScale     = 0x150,
     OFF_MoveComp_JumpZVelocity    = 0x158,
     OFF_WorldSettings_TimeDilation= 0x2E8,
@@ -138,6 +143,7 @@ enum : uint64_t {
     GOBJECTS_ADDR          = 0x107A48340ULL,
     GNAMES_ADDR            = 0x107430540ULL,
 
+    FA_ProcessEvent        = 0x101BC20C8,  // UObject::ProcessEvent (Basic.hpp)
     FA_GetMaxSpeed         = 0x103551790,  // UMovementComponent::GetMaxSpeed() const
     FA_GetStaminaGauge     = 0x10159136C,  // UUEMenuPlayEnvSettings::GetStaminaGauge(int32&, bool)
     FA_SetStaminaGauge     = 0x1015912E4,  // UUEMenuPlayEnvSettings::SetStaminaGauge(bool)
@@ -167,6 +173,7 @@ enum : uint64_t {
     FA_UEMenu_SetRadar     = 0x10159173C,  // UUEMenuPlayEnvSettings::SetRadarDisp(bool)
 };
 
+static const uint32_t PE_VTABLE_IDX     = 0x44;  // ProcessEventIdx (Basic.hpp)
 static const uint8_t  QTE_RESULT_JUST    = 2;    // EEPKR_QTEResult: Fail=0 Success=1 Just=2
 static const uint8_t  MATCH_PHASE_END    = 10;   // EEMatchPhase: ... SecondHalf=3 End=10
 static const uint32_t kObjDeadMask       = (1u << 28) | (1u << 29);  // Unreachable | PendingKill
@@ -1023,6 +1030,80 @@ static void ResolveRuntime()
     }
 }
 
+
+// ------------------------------------------------------------
+//  Hook-free versions of the cheats that normally need MSHookFunction.
+//  They only write data / call game functions, so they work without substrate or JIT.
+//  Each one switches itself off when its real hook is installed (see PES_HOOK_MASK).
+// ------------------------------------------------------------
+static inline bool HookOn(int bit) { return gHooksOK > 0 && (PES_HOOK_MASK & (1u << bit)) != 0; }
+
+static std::unordered_map<void*, float> gSpeedBase;   // movement component -> original MaxWalkSpeed
+
+static void RestoreSpeeds()
+{
+    for (auto& kv : gSpeedBase)
+        if (IsValidObject((UObject*)kv.first))
+            *(float*)((u8*)kv.first + OFF_CharMove_MaxWalkSpeed) = kv.second;
+    gSpeedBase.clear();
+}
+
+static void SetSpeedMul(UObject* pawn, float mul)
+{
+    if (!IsValidObject(pawn)) return;
+    void* mv = nullptr;
+    if (!Rd(pawn, OFF_ACharacter_CharMovement, mv) || !mv || !IsValidObject((UObject*)mv)) return;
+    auto it = gSpeedBase.find(mv);
+    if (it == gSpeedBase.end()) {
+        if (fabsf(mul - 1.0f) < 0.001f) return;          // nothing to change, nothing to remember
+        float cur = 0;
+        if (!Rd(mv, OFF_CharMove_MaxWalkSpeed, cur) || cur <= 0.0f || cur > 5000.0f) return;
+        it = gSpeedBase.emplace(mv, cur).first;
+    }
+    *(float*)((u8*)mv + OFF_CharMove_MaxWalkSpeed) = it->second * mul;
+}
+
+static void ApplySpeedNoHook()
+{
+    if (HookOn(0)) return;
+    if (!gCfg.speedBoost && !gCfg.slowOthers) { if (!gSpeedBase.empty()) RestoreSpeeds(); return; }
+    for (int i = 0; i < gCharCount; i++) {
+        UObject* c = gCharList[i];
+        float mul = (c == gPlayerPawn) ? (gCfg.speedBoost ? gCfg.speedMul : 1.0f)
+                                       : (gCfg.slowOthers ? 0.5f : 1.0f);
+        SetSpeedMul(c, mul);
+    }
+    if (gPlayerPawn) {                                    // your player may not be inside the list
+        bool inList = false;
+        for (int i = 0; i < gCharCount; i++) if (gCharList[i] == gPlayerPawn) { inList = true; break; }
+        if (!inList) SetSpeedMul(gPlayerPawn, gCfg.speedBoost ? gCfg.speedMul : 1.0f);
+    }
+}
+
+static void ApplyScoreLockNoHook()
+{
+    if (!gCfg.scoreLock || HookOn(3)) return;
+    UObject* store = MatchStore();
+    if (!store) return;
+    typedef void (*GetFn)(void*, i32*, i32*);
+    GetFn g = GameFn<GetFn>(FA_MatchData_GetScore);
+    if (!g) return;
+    i32 h = 0, a = 0;
+    g(store, &h, &a);
+    if (h != HomeScore() || a != AwayScore()) ApplyScoreNow();
+}
+
+static float gSlomoApplied = 1.0f;
+static void ApplyTimeNoHook()
+{
+    if (HookOn(8)) return;
+    float want = gCfg.timeControl ? gCfg.timeScale : 1.0f;
+    if (fabsf(want - gSlomoApplied) < 0.001f) return;
+    if (!CheatMgr()) return;                              // try again next refresh
+    CheatSlomo(want);
+    gSlomoApplied = want;
+}
+
 static void CheatTick()
 {
     double now = NowSec();
@@ -1036,10 +1117,13 @@ static void CheatTick()
         nextRefresh = now + 0.25;
         RefreshObjects(now);
         SyncFreeze();
+        ApplyScoreLockNoHook();
+        ApplyTimeNoHook();
     }
     DrainActions();
     ApplyWorldRestore();
     ApplyPawnCheats();
+    ApplySpeedNoHook();
     ApplyBallCheats();
     UpdateESP();
 }
@@ -1090,8 +1174,89 @@ static void InstallHooks()
     #undef HOOK
 }
 
+
+// ------------------------------------------------------------
+//  Tick source without code patching: UObject::ProcessEvent is virtual, so we replace its
+//  slot in the vtables (data pages, not code). Works on sideloaded devices without JIT/substrate.
+// ------------------------------------------------------------
+typedef void (*PE_t)(UObject*, void*, void*);
+static PE_t orig_PE = nullptr;
+
+static void Hook_ProcessEvent(UObject* self, void* fn, void* params)
+{
+    GameThreadTick();
+    if (orig_PE) orig_PE(self, fn, params);
+}
+
+static bool PatchPtr(uintptr_t slot, uintptr_t val)
+{
+    vm_address_t page = (vm_address_t)(slot & ~((uintptr_t)vm_page_size - 1));
+    vm_address_t ra = page;
+    vm_size_t rsz = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t objName = MACH_PORT_NULL;
+    if (vm_region_64(mach_task_self(), &ra, &rsz, VM_REGION_BASIC_INFO_64,
+                     (vm_region_info_t)&info, &cnt, &objName) != KERN_SUCCESS || ra > page) return false;
+    vm_prot_t oldProt = info.protection;
+    bool changed = false;
+    if (!(oldProt & VM_PROT_WRITE)) {
+        if (vm_protect(mach_task_self(), page, vm_page_size, FALSE,
+                       VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) return false;
+        changed = true;
+    }
+    *(volatile uintptr_t*)slot = val;
+    if (changed) vm_protect(mach_task_self(), page, vm_page_size, FALSE, oldProt);
+    return true;
+}
+
+static std::unordered_map<uintptr_t, bool> gVtSeen;   // only touched by the scan block
+
+static int PatchProcessEventVtables()
+{
+    if (!gObjects || !gImageBase) return 0;
+    uintptr_t peAddr = Addr(FA_ProcessEvent);
+    if (!orig_PE) orig_PE = (PE_t)peAddr;
+    int patched = 0;
+    for (int32_t i = 0; i < gObjects->NumElements; i++) {
+        FUObjectItem* it = ItemAt(i);
+        if (!it) continue;
+        UObject* o = nullptr;
+        if (!SafeRead(&it->Object, &o, sizeof(o)) || !o) continue;
+        uintptr_t vt = 0;
+        if (!SafeRead(o, &vt, sizeof(vt)) || !vt || (vt & 7)) continue;
+        if (gVtSeen.find(vt) != gVtSeen.end()) continue;
+        gVtSeen[vt] = true;
+        uintptr_t slot = vt + (uintptr_t)PE_VTABLE_IDX * sizeof(void*);
+        uintptr_t cur = 0;
+        if (!SafeRead((void*)slot, &cur, sizeof(cur)) || cur != peAddr) continue;   // class overrides it: skip
+        if (PatchPtr(slot, (uintptr_t)Hook_ProcessEvent)) patched++;
+    }
+    return patched;
+}
+
+static std::atomic<int>  gPEPatched{0};
+static std::atomic<bool> gPEScanning{false};
+inline int PEPatched() { return gPEPatched.load(); }
+
+// called from a main-thread timer: scans on a background queue, quickly at first, rarely once patched
+inline void PEHookRetry()
+{
+    static double next = 0;
+    double now = NowSec();
+    if (now < next) return;
+    next = now + (gPEPatched.load() > 0 ? 20.0 : 2.0);
+    if (!gImageBase || !gObjects) { ResolveRuntime(); if (!gImageBase || !gObjects) return; }
+    if (gPEScanning.exchange(true)) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        int n = PatchProcessEventVtables();
+        if (n > 0) gPEPatched.fetch_add(n);
+        gPEScanning.store(false);
+    });
+}
+
 // ---- public API for the UI ----
-inline void StartEngine()      { ResolveRuntime(); InstallHooks(); }
+inline void StartEngine()      { ResolveRuntime(); InstallHooks(); PEHookRetry(); }
 inline bool EngineReady()      { return gObjects && gNames; }
 inline bool HasPlayer()        { return gPlayerPawn != nullptr; }
 inline bool HasBall()          { return gBall != nullptr; }
@@ -1206,6 +1371,11 @@ inline float g_gameScale = 0.f;    // game view pixels per point (refreshed from
     X(ST_BALL,      "Ball", "ลูกบอล") \
     X(ST_OK,        "ready", "พร้อม") \
     X(ST_WAIT,      "waiting", "กำลังรอ") \
+    X(P_ACCOUNT,    "ACCOUNT", "บัญชี") \
+    X(A_WIPE,       "Reset account (wipe local data)", "รีเซ็ตบัญชี (ลบข้อมูลในเครื่อง)") \
+    X(A_WIPE_OK,    "Tap again to CONFIRM - game will close", "แตะอีกครั้งเพื่อยืนยัน - เกมจะปิด") \
+    X(N_WIPE,       "Deletes this game's saved data and keychain on this device. A linked account can be restored by logging in again; an unlinked one is lost.", "ลบข้อมูลเกมและ keychain ในเครื่องนี้ บัญชีที่ผูกไว้ล็อกอินกลับได้ บัญชีที่ไม่ได้ผูกจะหาย") \
+    X(S_HIDEREC,    "Hide from screen recording", "ซ่อนตอนอัดหน้าจอ") \
     X(APP_SUB,      "eFootball PES 11.2.0", "eFootball PES 11.2.0") \
     X(ABOUT_1,      "PES 11.2.0 trainer", "เทรนเนอร์ PES 11.2.0") \
     X(ABOUT_2,      "ImGui + Metal / iOS dylib", "ImGui + Metal / ไดลิบ iOS")
@@ -1723,15 +1893,30 @@ inline void PageSettings(float avail) {
 
             BeginPanel(Tr(P_MENU), w);
             Check(Tr(S_PILL), &s.showPill);
+            Check(Tr(S_HIDEREC), &gHideOnCapture);
             SliderRow(Tr(SL_ALPHA), &s.menuAlpha, 0.4f, 1.f, "%.2f");
             if (ActionButton(Tr(S_HIDE), ImVec2(-1, U(34.f)))) s.open = false;
+            EndPanel();
+
+            BeginPanel(Tr(P_ACCOUNT), w);
+            {
+                static double armedUntil = 0.0;
+                double nowT = ImGui::GetTime();
+                bool armed = nowT < armedUntil;
+                if (ActionButton(armed ? Tr(A_WIPE_OK) : Tr(A_WIPE), ImVec2(-1, U(34.f)))) {
+                    if (armed) PesWipeLocalData();
+                    else armedUntil = nowT + 4.0;
+                }
+                NoteText(Tr(N_WIPE));
+            }
             EndPanel();
         },
         [&](float w) {
             BeginPanel(Tr(P_STATUS), w);
             StatusLine("Substrate (MSHookFunction)", gSubstrateFound);
             StatusLine("Hooks installed", gHooksOK > 0 && gHooksOK == gHooksTried);
-            StatusLine("Game tick (hook alive)", Pes::HookTickAlive());
+            StatusLine("ProcessEvent tick patched", Pes::PEPatched() > 0);
+            StatusLine("Game tick running", Pes::HookTickAlive());
             StatusLine(Tr(ST_ENGINE), Pes::EngineReady());
             StatusLine(Tr(ST_PLAYER), Pes::HasPlayer());
             StatusLine(Tr(ST_BALL), Pes::HasBall());
@@ -2490,6 +2675,7 @@ static const char *kLogoB64 =
 @end
 
 static ArssWindow *gWindow = nil;
+static void PesApplyCaptureState();
 
 // pixels-per-point of the game's own view: ProjectWorldLocationToScreen returns viewport pixels
 static float PesGameScale() {
@@ -2526,6 +2712,7 @@ static void ArssStart(int attempt) {
     vc.view.backgroundColor = UIColor.clearColor;
     gWindow.rootViewController = vc;
     gWindow.hidden = NO;
+    PesApplyCaptureState();
 }
 
 // The engine tick normally runs on the game thread (FOV hook). When that hook is silent
@@ -2539,6 +2726,66 @@ static void PesStartFallbackTimer() {
     [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
 }
 
+// Screen recording / AirPlay mirroring set UIScreen.isCaptured; screenshots do not.
+// So hiding the overlay while captured gives a clean video but leaves screenshots untouched.
+static void PesApplyCaptureState() {
+    if (!gWindow) return;
+    BOOL hide = gHideOnCapture && UIScreen.mainScreen.isCaptured;
+    if (gWindow.hidden != hide) gWindow.hidden = hide;
+}
+
+static void PesStartCaptureWatch() {
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIScreenCapturedDidChangeNotification
+                                                      object:nil
+                                                       queue:NSOperationQueue.mainQueue
+                                                  usingBlock:^(NSNotification *n) { PesApplyCaptureState(); }];
+    NSTimer *t = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+        PesApplyCaptureState();
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+}
+
+// keeps trying to put the ProcessEvent tick in place until the engine is up
+static void PesStartPETimer() {
+    NSTimer *t = [NSTimer timerWithTimeInterval:2.0 repeats:YES block:^(NSTimer *timer) {
+        Pes::PEHookRetry();
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:t forMode:NSRunLoopCommonModes];
+}
+
+// Account reset: removes this app's saved data, preferences and keychain items, then closes the game.
+// Files starting with "Arss" (our font) or "MobileDumper" are kept.
+static void PesWipeLocalData() {
+    @autoreleasepool {
+        NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+        if (bid) [[NSUserDefaults standardUserDefaults] removePersistentDomainForName:bid];
+        [[NSUserDefaults standardUserDefaults] synchronize];
+
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *home = NSHomeDirectory();
+        for (NSString *dir in @[@"Documents", @"Library", @"tmp"]) {
+            NSString *full = [home stringByAppendingPathComponent:dir];
+            for (NSString *name in [fm contentsOfDirectoryAtPath:full error:nil]) {
+                if ([name hasPrefix:@"Arss"] || [name hasPrefix:@"MobileDumper"]) continue;
+                [fm removeItemAtPath:[full stringByAppendingPathComponent:name] error:nil];
+            }
+        }
+
+        // keychain, through dlsym so no extra framework is needed in the Makefile.
+        // "class", "genp" ... "sync"/"syna" are the raw values of kSecClass, kSecClassGenericPassword ...
+        // kSecAttrSynchronizable / kSecAttrSynchronizableAny.
+        typedef OSStatus (*SecDeleteFn)(CFDictionaryRef);
+        SecDeleteFn del = (SecDeleteFn)dlsym(RTLD_DEFAULT, "SecItemDelete");
+        if (del) {
+            for (NSString *cls in @[@"genp", @"inet", @"cert", @"keys", @"idnt"]) {
+                del((__bridge CFDictionaryRef)@{ @"class": cls, @"sync": @"syna" });
+                del((__bridge CFDictionaryRef)@{ @"class": cls });
+            }
+        }
+    }
+    exit(0);
+}
+
 __attribute__((constructor)) static void ArssInit() {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         Pes::StartEngine();
@@ -2546,5 +2793,7 @@ __attribute__((constructor)) static void ArssInit() {
         PesStartFallbackTimer();
 #endif
         ArssStart(0);
+        PesStartCaptureWatch();
+        PesStartPETimer();
     });
 }
