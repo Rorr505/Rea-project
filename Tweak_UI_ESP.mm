@@ -10,9 +10,9 @@
 //        STATUS     (overlay / font / hook engine / display)
 //        ABOUT
 //
-//  HOW TO ADD A NEW TAB  (copy the TEST tab as a template)
+//  HOW TO ADD A NEW TAB  (copy the ESP tab as a template)
 //    1. add  X(TAB_xxx, "NAME", "ชื่อไทย")  and the texts it uses to MENU_STRINGS (English + Thai)
-//    2. write  inline void PageXxx(float avail)  -  copy PageTest(), keep the BeginPanel/EndPanel pattern
+//    2. write  inline void PageXxx(float avail)  -  copy PageEsp(), keep the BeginPanel/EndPanel pattern
 //    3. in Draw(): add Tr(TAB_xxx) to  tabs[]  and raise  tabN
 //    4. in Draw(): add  case N: PageXxx(avail); break;  to the switch
 //  Widgets: Check (switch) / SliderRow / ComboRow (dropdown) / ActionButton / NoteText / InfoRow
@@ -72,6 +72,7 @@ inline bool g_thaiOK = false;      // set when a Thai-capable font was merged in
 // ---------------- localisation (English / Thai) ----------------
 // One table, one macro: ids and both languages stay aligned, so a missing translation cannot happen.
 #define MENU_STRINGS(X) \
+    X(TAB_SETTINGS, "SETTINGS", "ตั้งค่า") \
     X(P_E_PRESET,   "PRESET",   "ชุดสำเร็จรูป") \
     X(P_E_TEXT,     "TEXT",     "ข้อความ") \
     X(P_E_RANGE,    "DISTANCE", "ระยะ") \
@@ -96,8 +97,6 @@ inline bool g_thaiOK = false;      // set when a Thai-capable font was merged in
     X(O_TR,         "Top right", "บนขวา") \
     X(O_BL,         "Bottom left", "ล่างซ้าย") \
     X(O_BR,         "Bottom right", "ล่างขวา") \
-    X(TAB_SETTINGS, "SETTINGS", "ตั้งค่า") \
-    X(TAB_TEST,     "TEST",     "ทดสอบ") \
     X(TAB_ESP,      "ESP",      "อีเอสพี") \
     X(P_E_FEAT,     "FEATURES", "ฟีเจอร์") \
     X(P_E_TRACK,    "TRACKING", "การติดตาม") \
@@ -134,21 +133,7 @@ inline bool g_thaiOK = false;      // set when a Thai-capable font was merged in
     X(C_MINT,       "Mint",     "เขียวมิ้นต์") \
     X(C_ROSE,       "Rose",     "ชมพู") \
     X(C_WHITE,      "White",    "ขาว") \
-    X(P_T_TOGGLE,   "TOGGLES",  "สวิตช์") \
-    X(P_T_SLIDER,   "SLIDERS",  "สไลเดอร์") \
-    X(P_T_PICK,     "DROPDOWN", "เมนูเลือก") \
-    X(P_T_BUTTON,   "BUTTONS",  "ปุ่มกด") \
-    X(P_T_NOTE,     "NOTE",     "หมายเหตุ") \
-    X(T_SWITCH_A,   "Example switch A", "สวิตช์ตัวอย่าง A") \
-    X(T_SWITCH_B,   "Example switch B", "สวิตช์ตัวอย่าง B") \
-    X(T_SLIDER_I,   "Whole number", "เลขจำนวนเต็ม") \
-    X(T_SLIDER_F,   "Decimal", "ทศนิยม") \
-    X(T_COMBO,      "Choose", "เลือก") \
-    X(T_BTN,        "Example button", "ปุ่มตัวอย่าง") \
-    X(T_BTN_RESET,  "Reset counter", "รีเซ็ตตัวนับ") \
-    X(T_CLICKS,     "Clicks", "จำนวนกด") \
-    X(T_NOTE,       "TEST tab: a template with every widget. Copy PageTest() to build a new tab.", \
-                    "แท็บทดสอบ: ต้นแบบที่มี widget ครบ คัดลอก PageTest() เพื่อสร้างแท็บใหม่") \
+    X(E_DEMO,       "Preview (demo)", "ตัวอย่าง (ข้อมูลจำลอง)") \
     X(P_LANG,       "LANGUAGE", "ภาษา") \
     X(P_MENU,       "MENU",     "เมนู") \
     X(P_STATUS,     "STATUS",   "สถานะ") \
@@ -584,42 +569,7 @@ inline void PageSettings(float avail) {
         });
 }
 
-// ---------------- TEST page (template: one example of every widget) ----------------
-//   Values live in static variables here; real features would store them in their own config struct.
-inline void PageTest(float avail) {
-    static bool  swA = false, swB = true;       // Check()      -> bool
-    static float sI = 50.f, sF = 0.5f;          // SliderRow()  -> float (min, max, printf format)
-    static int   pick = 0;                      // ComboRow()   -> index into items[]
-    static int   clicks = 0;                    // ActionButton() returns true on tap
-    static const char* const items[3] = { "Option 1", "Option 2", "Option 3" };
-    TwoCols(avail,
-        [&](float w) {
-            BeginPanel(Tr(P_T_TOGGLE), w);
-            Check(Tr(T_SWITCH_A), &swA);
-            Check(Tr(T_SWITCH_B), &swB);
-            if (swA) NoteText(Tr(T_NOTE));       // controls can appear only while a switch is on
-            EndPanel();
-
-            BeginPanel(Tr(P_T_SLIDER), w);
-            SliderRow(Tr(T_SLIDER_I), &sI, 0.f, 100.f, "%.0f");
-            SliderRow(Tr(T_SLIDER_F), &sF, 0.f, 1.f, "%.2f");
-            EndPanel();
-        },
-        [&](float w) {
-            BeginPanel(Tr(P_T_PICK), w);
-            ComboRow(Tr(T_COMBO), &pick, items, 3);
-            EndPanel();
-
-            BeginPanel(Tr(P_T_BUTTON), w);
-            if (ActionButton(Tr(T_BTN), ImVec2(-1, U(34.f)))) clicks++;
-            if (ActionButton(Tr(T_BTN_RESET), ImVec2(-1, U(34.f)))) clicks = 0;
-            char buf[16]; snprintf(buf, sizeof(buf), "%d", clicks);
-            InfoRow(Tr(T_CLICKS), buf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
-            EndPanel();
-        });
-}
-
-// ---------------- ESP (settings page + overlay renderer + game-data slots) ----------------
+// ---------------- ESP tab (settings page + overlay renderer + game-data slots) ----------------
 #include "EspCore.h"
 
 // ---------------- top-center pill: [logo] . MENU  (tap = open/close menu) ----------------
@@ -844,33 +794,32 @@ inline void Draw() {
         if (x1 > xm) dl->AddRectFilledMultiColor(ImVec2(fmaxf(xm, x0), y0), ImVec2(x1, y1), ac, tr, tr, ac);
     }
 
-    // tab strip (horizontal, sliding highlight)
-    const float tabH = U(34.f), tabW = U(130.f);
-    const float tabY = headerH + U(10.f);
+    // tab sidebar (vertical, on the left, sliding highlight)
+    const float sideW = U(150.f), tabH = U(38.f), tabGap = U(8.f);
+    const float sideY = headerH + U(14.f);
     {
-        const char* tabs[3] = { Tr(TAB_SETTINGS), Tr(TAB_TEST), Tr(TAB_ESP) };
-        const int   tabN = 3;
-        float gapX = ImGui::GetStyle().ItemSpacing.x;
+        const char* tabs[2] = { Tr(TAB_ESP), Tr(TAB_SETTINGS) };
+        const int   tabN = 2;
         if (!g_indInit) { g_indIdx = (float)s.tab; g_indInit = true; }
         g_indIdx += ((float)s.tab - g_indIdx) * (1.f - expf(-13.f * dt));
-        float hx = wp.x + pad + g_indIdx * (tabW + gapX);
-        float hy = wp.y + tabY;
-        dl->AddRectFilled(ImVec2(hx, hy), ImVec2(hx + tabW, hy + tabH), ImGui::GetColorU32(kAccent), U(10.f));
-        ImGui::SetCursorPos(ImVec2(pad, tabY));
+        float hx = wp.x + pad;
+        float hy = wp.y + sideY + g_indIdx * (tabH + tabGap);
+        dl->AddRectFilled(ImVec2(hx, hy), ImVec2(hx + sideW, hy + tabH), ImGui::GetColorU32(kAccent), U(10.f));
         for (int i = 0; i < tabN; i++) {
-            if (i > 0) ImGui::SameLine();
-            if (TabButton(tabs[i], s.tab == i, ImVec2(tabW, tabH))) s.tab = i;
+            ImGui::SetCursorPos(ImVec2(pad, sideY + (float)i * (tabH + tabGap)));
+            if (TabButton(tabs[i], s.tab == i, ImVec2(sideW, tabH))) s.tab = i;
         }
     }
 
     // content (drag anywhere to scroll, with inertia)
-    const float contentY = tabY + tabH + U(10.f);
+    const float contentX = pad + sideW + U(12.f);
+    const float contentY = sideY;
     const float contentH = ws.y - contentY - U(14.f);
-    const float cw = ws.x - pad * 2.f;
-    ImGui::SetCursorPos(ImVec2(pad, contentY));
+    const float cw = ws.x - contentX - pad;
+    ImGui::SetCursorPos(ImVec2(contentX, contentY));
     if (g_resetScroll) { g_scrContent.scroll = 0.f; g_scrContent.vel = 0.f; g_resetScroll = false; }
     {
-        ImVec2 r0(wp.x + pad, wp.y + contentY);
+        ImVec2 r0(wp.x + contentX, wp.y + contentY);
         TouchScrollUpdate(g_scrContent, r0, ImVec2(r0.x + cw, r0.y + contentH));
     }
     ImGui::BeginChild("##content", ImVec2(cw, contentH), false,
@@ -879,9 +828,8 @@ inline void Draw() {
 
     float avail = ImGui::GetContentRegionAvail().x - U(6.f);
     switch (s.tab) {
-        case 1:  PageTest(avail);     break;
-        case 2:  PageEsp(avail);      break;
-        default: PageSettings(avail); break;
+        case 1:  PageSettings(avail); break;
+        default: PageEsp(avail);      break;      // tab 0 = ESP (first)
     }
     ImGui::Dummy(ImVec2(0, U(10.f)));
     ScrollIndicator(g_scrContent);
