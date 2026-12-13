@@ -5,7 +5,7 @@
 //    - ข้อความเมนู (MENU_STRINGS) เพิ่มแล้ว
 //    - Draw() เรียก  DrawEsp(top)  และ  if (g_espActive) g_fast = true  แล้ว
 //
-//  ส่วนที่ต้องใส่เอง:  EspFetch()  (หัวข้อ C)   ตาราง offset/RVA อยู่หัวข้อ B
+//  EspFetch() เขียนแล้ว (หัวข้อ C)   ตาราง offset/RVA อยู่หัวข้อ B   |   kEspDemo = ค่าเริ่มต้นของโหมดจำลอง
 //  สวิตช์ "Preview (demo)" ในแท็บ ESP = ข้อมูลจำลองไว้ดูหน้าตา (ปกติปิด จอจะเหมือนเดิม)
 //  การตั้งค่าบันทึกอัตโนมัติ (NSUserDefaults)
 // ============================================================
@@ -15,6 +15,9 @@
 // ------------------------------------------------------------
 //  A) SETTINGS
 // ------------------------------------------------------------
+// true = เปิดโหมดข้อมูลจำลอง (demo) เป็นค่าเริ่มต้น  |  false = อ่านข้อมูลจริงจากเกม
+inline constexpr bool kEspDemo = false;
+
 struct EspCfg {
     // features
     bool  name = true, health = true, box = true, skeleton = false, weapon = false, distance = true;
@@ -33,7 +36,8 @@ struct EspCfg {
     // radar
     float radarSize = 1.0f, radarRange = 150.f;
     int   radarPos = 0;                                              // 0 TL 1 TR 2 BL 3 BR
-    bool  demo = false;                                              // true = ตัวอย่างจำลอง (ปกติปิด)
+    bool  demo = kEspDemo;                                           // true = ตัวอย่างจำลอง (ปกติปิด)
+    bool  dbgOn = true, dbgScreen = false;                           // DEBUG: บันทึก log / แสดงสถานะบนจอ (SETTINGS > DEBUG)
     int   preset = 1;
 };
 
@@ -44,6 +48,7 @@ inline void EspSave(const EspCfg& e) {
 inline void EspLoad(EspCfg& e) {
     NSData* d = [[NSUserDefaults standardUserDefaults] dataForKey:ESP_CFG_KEY];
     if (d && d.length == sizeof(EspCfg)) memcpy(&e, d.bytes, sizeof(EspCfg));   // ขนาดไม่ตรง (แก้ struct) = ใช้ค่าเริ่มต้น
+    e.demo = kEspDemo;                                                          // เริ่มเกมใหม่ทุกครั้ง = ใช้ค่า kEspDemo (กันค่า demo เก่าที่บันทึกไว้)
 }
 inline EspCfg& E() {
     static EspCfg e; static bool init = false;
@@ -53,7 +58,7 @@ inline EspCfg& E() {
 
 // ชุดสำเร็จรูป: 0 เรียบง่าย / 1 สมดุล (ค่าเริ่มต้น) / 2 ครบ   (คงสีที่เลือกไว้)
 inline void EspApplyPreset(EspCfg& e, int p) {
-    EspCfg d; d.preset = p; d.color = e.color; d.demo = e.demo;
+    EspCfg d; d.preset = p; d.color = e.color; d.demo = e.demo; d.dbgOn = e.dbgOn; d.dbgScreen = e.dbgScreen;
     if (p == 0) {
         d.name = false; d.distance = false; d.arrow = true; d.radar = false; d.count = false;
         d.boxStyle = 1; d.thick = 1.1f; d.labelMax = 4.f; d.opacity = 0.85f;
@@ -143,6 +148,11 @@ inline void PageEsp(float avail) {
 // ------------------------------------------------------------
 namespace GameData {
 
+    // ตรวจกับ dump แล้ว (2026-12-13): RVA ของเมธอดทุกตัวในตาราง Off ตรงกับ dump และอยู่ในคลาสที่ถูกต้อง
+    //   (PlayerEntity / EntityManager / UnityEngine.Camera), field offset ของ PlayerEntity/EntityBase/EntityManager ตรงทั้งหมด,
+    //   PlayerEntity ไม่มีคลาสลูก (เทียบ class pointer เพื่อแยกผู้เล่นได้)
+    // ยังพิสูจน์จาก dump ไม่ได้ (generic = offset 0 ใน dump) -> ตรวจตอนรันที่ SETTINGS > DEBUG:
+    //   layout ของ Dictionary (เทียบ _count กับ EntityManager.Count), หน่วยของ RotateY, ชนิดพิกัดจาก get_PosX vs field
     // ที่มา: com.tencent.rmcn_dump.cs (ไฟล์เต็ม, Unity IL2CPP, 142 assemblies)
     // ใช้ได้กับ build ที่ dump เท่านั้น - ตัวเลขใน dump ไม่ได้ทดสอบ runtime
     // หมายเหตุ: dump header Base=0x113294000 (รายงานเก่า 0x116c00000) แต่ RVA ตรงกัน = base เปลี่ยนตามรอบรัน (ASLR)
@@ -152,11 +162,12 @@ namespace GameData {
 
     // ---- หา base ของโมดูลอัตโนมัติทุกครั้งที่เปิดเกม (dyld) ----
     // ค่า = ที่อยู่ที่โมดูลถูกโหลดใน process นี้ (เปลี่ยนทุกรอบเพราะ ASLR) -> คำนวณใหม่ทุกครั้งที่ process เริ่ม
+    inline char g_baseImage[200] = "";               // path ของโมดูลที่ใช้เป็น base (ไว้ดูใน DEBUG)
     inline uintptr_t FindModuleBase(const char* name) {
         uint32_t n = _dyld_image_count();
         for (uint32_t i = 0; i < n; i++) {
             const char* path = _dyld_get_image_name(i);
-            if (path && strstr(path, name)) return (uintptr_t)_dyld_get_image_header(i);
+            if (path && strstr(path, name)) { strlcpy(g_baseImage, path, sizeof(g_baseImage)); return (uintptr_t)_dyld_get_image_header(i); }
         }
         return 0;
     }
@@ -166,7 +177,11 @@ namespace GameData {
         if (b) return b;
         b = FindModuleBase(kModule);
         if (!b && _dyld_image_count() > 0)            // เผื่อ il2cpp อยู่ใน executable หลัก
-            if (kModuleFallbackMain) b = (uintptr_t)_dyld_get_image_header(0);
+            if (kModuleFallbackMain) {
+                b = (uintptr_t)_dyld_get_image_header(0);
+                const char* nm = _dyld_get_image_name(0);
+                snprintf(g_baseImage, sizeof(g_baseImage), "%s  (fallback: main executable)", nm ? nm : "?");
+            }
         return b;
     }
     // ที่อยู่จริงของ RVA  ->  Base() + rva   (คืน 0 ถ้ายังหา base ไม่ได้ ให้เช็คก่อนใช้)
@@ -337,13 +352,536 @@ struct EspFrame {
     int count = 0;
 };
 
-// [FILL]  อ่านข้อมูลเกม -> เติม EspFrame (คืน false = เฟรมนี้ไม่มีข้อมูล)
-//   ลำดับที่แนะนำ: base -> TypeInfo -> PlayerList -> วนผู้เล่น -> Field -> ตำแหน่งโลก
-//                  -> WorldToScreen -> head/feet/bone/rel/yaw
+// ---- helper: อ่านหน่วยความจำอย่างปลอดภัย + เรียกเมธอดของเกม --------------------
+struct EspV3 { float x, y, z; };
+
+namespace EspMem {
+    // vm_read_overwrite = ที่อยู่เสียไม่ crash (คืน false)
+    inline bool Rd(uintptr_t a, void* out, size_t n) {
+        if (a < 0x10000 || a >= 0x0001000000000000ull) return false;
+        vm_size_t got = 0;
+        return vm_read_overwrite(mach_task_self(), (vm_address_t)a, (vm_size_t)n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n;
+    }
+    template <class T> inline T Get(uintptr_t a, T def = T()) { T v = def; return Rd(a, &v, sizeof(T)) ? v : def; }
+    inline uintptr_t Ptr(uintptr_t a) { return Get<uintptr_t>(a, 0); }
+
+    // Il2CppString: length(int32) ที่ +0x10, ตัวอักษร UTF-16 เริ่ม +0x14  -> UTF-8
+    inline void Str(uintptr_t s, char* out, size_t cap) {
+        out[0] = 0;
+        if (!s || cap < 2) return;
+        int len = Get<int>(s + 0x10, 0);
+        if (len <= 0) return;
+        if (len > 64) len = 64;
+        uint16_t w[64];
+        if (!Rd(s + 0x14, w, (size_t)len * 2)) return;
+        size_t o = 0;
+        for (int i = 0; i < len; i++) {
+            uint32_t c = w[i];
+            if (c >= 0xD800 && c <= 0xDBFF && i + 1 < len && w[i + 1] >= 0xDC00 && w[i + 1] <= 0xDFFF) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (w[i + 1] - 0xDC00); i++;
+            }
+            if (c < 0x80)       { if (o + 1 >= cap) break; out[o++] = (char)c; }
+            else if (c < 0x800) { if (o + 2 >= cap) break; out[o++] = (char)(0xC0 | (c >> 6)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+            else if (c < 0x10000){ if (o + 3 >= cap) break; out[o++] = (char)(0xE0 | (c >> 12)); out[o++] = (char)(0x80 | ((c >> 6) & 0x3F)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+            else                { if (o + 4 >= cap) break; out[o++] = (char)(0xF0 | (c >> 18)); out[o++] = (char)(0x80 | ((c >> 12) & 0x3F)); out[o++] = (char)(0x80 | ((c >> 6) & 0x3F)); out[o++] = (char)(0x80 | (c & 0x3F)); }
+        }
+        out[o] = 0;
+    }
+
+    // ที่อยู่เมธอด (arm64e ต้อง sign pointer ก่อนเรียก)
+    inline void* Fn(uintptr_t rva) {
+        uintptr_t a = GameData::A(rva);
+        if (!a) return nullptr;
+#if defined(__has_feature)
+#if __has_feature(ptrauth_calls)
+        return ptrauth_sign_unauthenticated((void*)a, ptrauth_key_function_pointer, 0);
+#endif
+#endif
+        return (void*)a;
+    }
+    // IL2CPP instance method: ret fn(this, MethodInfo*)
+    template <class R> inline R CallThis(uintptr_t rva, uintptr_t self, R def = R()) {
+        void* fn = Fn(rva);
+        if (!fn || !self) return def;
+        return ((R (*)(void*, const void*))fn)((void*)self, nullptr);
+    }
+    // IL2CPP static method: ret fn(MethodInfo*)
+    template <class R> inline R CallStatic(uintptr_t rva, R def = R()) {
+        void* fn = Fn(rva);
+        if (!fn) return def;
+        return ((R (*)(const void*))fn)(nullptr);
+    }
+    // Camera.WorldToScreenPoint(Vector3) : จุดเริ่ม (0,0) = มุมล่างซ้าย, z < 0 = อยู่หลังกล้อง
+    inline EspV3 W2S(uintptr_t cam, EspV3 p) {
+        void* fn = Fn(GameData::O().M_W2S);
+        if (!fn || !cam) return EspV3{0, 0, -1};
+        return ((EspV3 (*)(void*, EspV3, const void*))fn)((void*)cam, p, nullptr);
+    }
+}
+
+// ============================================================
+//  DEBUG  (เปิดดูได้ที่ SETTINGS > DEBUG)
+//   - สถานะทุกขั้นของ EspFetch + ตัวนับ + ตรวจ layout ตอนรัน
+//   - log ย้อนหลัง 48 บรรทัด / คัดลอกหรือบันทึกรายงานส่งต่อได้
+//   - "รอยเท้า" (breadcrumb) เขียนลงไฟล์ mmap ทุกขั้น -> ถ้าเกม crash เปิดรอบหน้าจะเห็นว่าตายตรงไหน
+// ============================================================
+enum EspStage { ES_NOTRUN = 0, ES_OK, ES_NOBASE, ES_NOME, ES_NOCLASS, ES_NOCAM, ES_BADSCREEN, ES_NOPLAYERS, ES_FILTERED, ES_COUNT };
+inline const char* EspStageName(int s) {
+    static const char* n[ES_COUNT] = {
+        "not run yet",
+        "OK - reading game data",
+        "no module base (check GameData::kModule)",
+        "get_MyPlayerClient = null (not in a match yet, or wrong RVA)",
+        "cannot read my object (bad pointer)",
+        "Camera.main = null",
+        "bad screen size from camera",
+        "no other players found in EntityManager",
+        "players found but none can be drawn" };
+    return (s >= 0 && s < ES_COUNT) ? n[s] : "?";
+}
+
+struct EspDbg {
+    int stage = ES_NOTRUN;
+    long long frames = 0, okFrames = 0;
+    uintptr_t me = 0, cls = 0, cam = 0, em = 0, dict = 0, entries = 0;
+    int dictCount = -1, emCount = -1, pw = 0, ph = 0;
+    int scanned = 0, cached = 0, drawn = 0;
+    int sSkipClass = 0, sSkipHash = 0, sSkipNull = 0;                 // ผลสแกนล่าสุด
+    int fStale = 0, fLocal = 0, fDead = 0, fZero = 0, fTeam = 0, fOff = 0;   // ผลเฟรมล่าสุด
+    double fetchMs = 0, scanMs = 0, lastScanAt = 0;
+    float myPos[3] = {0, 0, 0}, myYaw = 0, myHp = 0, myMaxHp = 0;
+    float myPosFld[3] = {0, 0, 0};                                    // ตำแหน่งจาก field _PosX/Y/Z_Smooth (เทียบกับ getter)
+    float yawRawMin = 1e9f, yawRawMax = -1e9f;                        // ช่วงค่า RotateY ดิบที่เคยเห็น (ไว้เดาหน่วย)
+    long long myTeam = 0;
+    char myName[24] = "";
+    bool machOk = false;
+    bool rvaOk[6] = {false, false, false, false, false, false};
+    char firstEnt[112] = "";
+    int  lastLoggedCached = -1, lastLoggedMismatch = -1;
+    double nextStaleLog = 0;
+    enum { LOGN = 48, LOGW = 140 };
+    char log[LOGN][LOGW];
+    int  logHead = 0, logCount = 0;
+};
+inline EspDbg& D() { static EspDbg d; return d; }
+
+inline void EspLog(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+inline void EspLog(const char* fmt, ...) {
+    if (!E().dbgOn) return;
+    EspDbg& d = D();
+    char b[EspDbg::LOGW - 12];
+    va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+    snprintf(d.log[d.logHead], EspDbg::LOGW, "%7.2f %s", ImGui::GetTime(), b);
+    d.logHead = (d.logHead + 1) % EspDbg::LOGN;
+    if (d.logCount < EspDbg::LOGN) d.logCount++;
+}
+inline const char* EspLogLine(int i) {          // i = 0 เก่าสุด ... logCount-1 ใหม่สุด
+    EspDbg& d = D();
+    int start = (d.logHead - d.logCount + EspDbg::LOGN) % EspDbg::LOGN;
+    return d.log[(start + i) % EspDbg::LOGN];
+}
+inline void EspLogClear() { D().logHead = 0; D().logCount = 0; }
+inline void EspSetStage(int st) {
+    EspDbg& d = D();
+    if (d.stage != st) { EspLog("stage: %s", EspStageName(st)); d.stage = st; }
+}
+inline double EspNowMs() { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1.0e6; }
+
+// breadcrumb: เขียนชื่อขั้นตอนล่าสุดลงไฟล์ที่ map เข้าหน่วยความจำ (รอด crash) ----------
+namespace EspCrumb {
+    inline char* buf = nullptr;                    // 128 ไบต์: [0..111] ข้อความ, [112] index, [120] pointer
+    inline char  prev[112] = "";                   // ของรอบก่อน (อ่านตอนเริ่ม)
+    inline int   prevIdx = -1;
+    inline unsigned long long prevObj = 0;
+    inline bool  tried = false;
+    inline void Init() {
+        if (tried) return;
+        tried = true;
+        NSString* dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (!dir) return;
+        NSString* path = [dir stringByAppendingPathComponent:@"ArssEspCrumb.bin"];
+        int fd = open(path.fileSystemRepresentation, O_RDWR | O_CREAT, 0644);
+        if (fd < 0) return;
+        if (ftruncate(fd, 128) != 0) { close(fd); return; }
+        void* m = mmap(nullptr, 128, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        close(fd);
+        if (m == MAP_FAILED) return;
+        buf = (char*)m;
+        memcpy(prev, buf, 111); prev[111] = 0;
+        memcpy(&prevIdx, buf + 112, 4);
+        memcpy(&prevObj, buf + 120, 8);
+        memset(buf, 0, 128);
+        strlcpy(buf, "init", 112);
+    }
+    inline void Set(const char* s, int idx = -1, uintptr_t obj = 0) {
+        if (!buf) return;
+        strlcpy(buf, s, 112);
+        memcpy(buf + 112, &idx, 4);
+        unsigned long long o64 = (unsigned long long)obj;
+        memcpy(buf + 120, &o64, 8);
+    }
+    // รอบก่อนจบผิดปกติ? (ไม่ใช่ว่าง และไม่ใช่ "idle")
+    inline bool PrevCrashed() { return prev[0] && strcmp(prev, "idle") != 0; }
+}
+
+// ปรับตามเกม
+inline constexpr float kEspHeadHeight = 1.75f;     // ความสูงจากเท้าถึงหัว (เมตร)  [VERIFY] ถ้ากรอบสูง/เตี้ยเกินให้ปรับ
+inline constexpr bool  kEspYawRadians = false;     // true ถ้า RotateY เป็นเรเดียน  [VERIFY]
+inline constexpr float kEspRescanSec  = 0.5f;      // สแกนรายชื่อผู้เล่นใหม่ทุกกี่วินาที
+
+// รายชื่อผู้เล่น (cache) - สแกน EntityManager.Entities แล้วเก็บเฉพาะ object ที่ class เดียวกับผู้เล่นเรา
+struct EspPlayerCache {
+    enum { MAX = 64 };
+    uintptr_t obj[MAX]; int64_t id[MAX]; int n = 0;
+    double nextScan = 0;
+};
+
+inline void EspScanPlayers(EspPlayerCache& c, uintptr_t me, uintptr_t cls) {
+    using namespace EspMem; GameData::Off& o = GameData::O();
+    EspDbg& d = D();
+    double t0 = EspNowMs();
+    c.n = 0; d.scanned = 0; d.sSkipClass = d.sSkipHash = d.sSkipNull = 0;
+    d.em = d.dict = d.entries = 0; d.dictCount = d.emCount = -1;
+
+    EspCrumb::Set("scan: call EntityManager.get_Instance");
+    uintptr_t em = CallStatic<uintptr_t>(o.M_EM_GetInstance);
+    d.em = em;
+    EspCrumb::Set("scan: call EntityManager.get_Count");
+    d.emCount = em ? CallThis<int>(o.M_EM_Count, em, -1) : -1;
+    EspCrumb::Set("scan: read dictionary");
+    uintptr_t dict = em ? Ptr(em + o.EM_Entities) : 0;
+    d.dict = dict;
+    uintptr_t entries = dict ? Ptr(dict + o.D_Entries) : 0;
+    d.entries = entries;
+    int count = dict ? Get<int>(dict + o.D_Count, -1) : -1;
+    d.dictCount = count;
+
+    // ตรวจ layout ของ Dictionary: _count (อ่านเอง) ควร >= Count ที่เกมรายงาน (ต่างได้นิดหน่อยเพราะช่องที่ถูกลบ)
+    int mism = (count >= 0 && d.emCount >= 0 && (count < d.emCount || count > d.emCount + 64 + d.emCount / 4)) ? 1 : 0;
+    if (mism != d.lastLoggedMismatch) {
+        d.lastLoggedMismatch = mism;
+        if (mism) EspLog("WARN dict layout? _count=%d but EntityManager.Count=%d -> check D_Entries/D_Count/EM_Entities", count, d.emCount);
+        else      EspLog("dict layout OK: _count=%d, EntityManager.Count=%d", count, d.emCount);
+    }
+
+    if (dict && entries && count > 0) {
+        if (count > 8192) count = 8192;
+        static uint8_t buf[8192 * 0x18];                            // อ่าน entries ทั้งก้อนครั้งเดียว
+        size_t es = o.D_EntrySize;
+        if (Rd(entries + o.A_First, buf, (size_t)count * es)) {
+            d.scanned = count;
+            EspCrumb::Set("scan: filter entities by class");
+            for (int i = 0; i < count && c.n < EspPlayerCache::MAX; i++) {
+                const uint8_t* e = buf + (size_t)i * es;
+                if (*(const int32_t*)e < 0) { d.sSkipHash++; continue; }     // ช่องว่าง (ถูกลบ)
+                uintptr_t v = *(const uintptr_t*)(e + o.D_EntryValue);
+                if (!v) { d.sSkipNull++; continue; }
+                if (v == me) continue;
+                if (Ptr(v) != cls) { d.sSkipClass++; continue; }             // ไม่ใช่ PlayerEntity
+                c.obj[c.n] = v;
+                c.id[c.n]  = *(const int64_t*)(e + o.D_EntryKey);
+                c.n++;
+            }
+        } else EspLog("WARN cannot read entries array at 0x%lx (count=%d)", (unsigned long)(entries + o.A_First), count);
+    }
+    d.cached = c.n;
+    d.scanMs = EspNowMs() - t0;
+    d.lastScanAt = ImGui::GetTime();
+    if (d.cached != d.lastLoggedCached) {
+        d.lastLoggedCached = d.cached;
+        EspLog("scan: entities=%d  other players=%d  (not player=%d, empty=%d)  %.2fms", d.scanned, d.cached, d.sSkipClass, d.sSkipHash + d.sSkipNull, d.scanMs);
+    }
+}
+
+// ตรวจว่า RVA สำคัญอ่านได้จริง (ถ้าอ่านไม่ได้ = base ผิดโมดูล / dump คนละ build)
+inline void EspSelfTestRva() {
+    using namespace EspMem; GameData::Off& o = GameData::O();
+    EspDbg& d = D();
+    uintptr_t b = GameData::Base();
+    d.machOk = b && Get<uint32_t>(b, 0) == 0xFEEDFACFu;
+    const uintptr_t rv[6] = { o.M_MyPlayerClient, o.M_EM_GetInstance, o.M_CamMain, o.M_W2S, o.M_PosX, o.M_Hp };
+    for (int i = 0; i < 6; i++) { uint32_t t; d.rvaOk[i] = b && Rd(GameData::A(rv[i]), &t, 4); }
+}
+
+// [DONE]  อ่านข้อมูลเกม -> เติม EspFrame
+//   me/EntityManager/Camera ผ่านเมธอด static (ไม่ต้องใช้ TypeInfo) -> W2S ด้วย Camera.WorldToScreenPoint
+//   ต้องเรียกจากเธรดหลัก (drawInMTKView = main thread ตรงตามนี้อยู่แล้ว)
 inline bool EspFetch(EspFrame& f) {
-    (void)f;
-    // ---- ใส่โค้ดของคุณที่นี่ ----
-    return false;
+    using namespace EspMem; GameData::Off& o = GameData::O();
+    EspDbg& d = D();
+    EspCrumb::Init();
+    struct Idle { ~Idle() { EspCrumb::Set("idle"); } } idleGuard;     // ออกจากฟังก์ชันปกติ = "idle"
+    f.count = 0; d.frames++; d.drawn = 0;
+    d.fStale = d.fLocal = d.fDead = d.fZero = d.fTeam = d.fOff = 0;
+    const bool dbg = E().dbgOn;
+    const double t0 = dbg ? EspNowMs() : 0.0;
+    auto fail = [&](int st) -> bool { EspSetStage(st); if (dbg) d.fetchMs = EspNowMs() - t0; return false; };
+
+    EspCrumb::Set("module base");
+    if (!GameData::Base()) return fail(ES_NOBASE);
+
+    EspCrumb::Set("call get_MyPlayerClient");
+    uintptr_t me = CallStatic<uintptr_t>(o.M_MyPlayerClient);
+    d.me = me;
+    if (!me) return fail(ES_NOME);
+    EspCrumb::Set("read my class pointer", -1, me);
+    uintptr_t cls = Ptr(me);
+    d.cls = cls;
+    if (!cls) return fail(ES_NOCLASS);
+
+    EspCrumb::Set("call Camera.get_main");
+    uintptr_t cam = CallStatic<uintptr_t>(o.M_CamMain);
+    d.cam = cam;
+    if (!cam) return fail(ES_NOCAM);
+    EspCrumb::Set("call Camera.pixelWidth/Height", -1, cam);
+    int pw = CallThis<int>(o.M_PixelW, cam, 0), ph = CallThis<int>(o.M_PixelH, cam, 0);
+    d.pw = pw; d.ph = ph;
+    if (pw <= 0 || ph <= 0) return fail(ES_BADSCREEN);
+    ImGuiIO& io = ImGui::GetIO();
+    const float sx = io.DisplaySize.x / (float)pw, sy = io.DisplaySize.y / (float)ph;
+
+    static EspPlayerCache cache;
+    double now = ImGui::GetTime();
+    bool scannedNow = false;
+    if (now >= cache.nextScan) {
+        EspSelfTestRva();
+        EspScanPlayers(cache, me, cls);
+        cache.nextScan = now + kEspRescanSec;
+        scannedNow = true;
+    }
+
+    EspCrumb::Set("call my get_PosX/Y/Z/RotateY/TeamId", -1, me);
+    EspV3 mp{ CallThis<float>(o.M_PosX, me), CallThis<float>(o.M_PosY, me), CallThis<float>(o.M_PosZ, me) };
+    float myYaw = CallThis<float>(o.M_RotateY, me);
+    if (myYaw < d.yawRawMin) d.yawRawMin = myYaw;
+    if (myYaw > d.yawRawMax) d.yawRawMax = myYaw;
+    if (kEspYawRadians) myYaw *= 57.29578f;
+    const int64_t myTeam = CallThis<int64_t>(o.M_TeamId, me, 0);
+    d.myPos[0] = mp.x; d.myPos[1] = mp.y; d.myPos[2] = mp.z; d.myYaw = myYaw; d.myTeam = (long long)myTeam;
+    if (scannedNow) {                                                // ทดสอบอ่านตัวเรา: HP + ชื่อ (ใช้เช็ค layout ของ string)
+        d.myPosFld[0] = Get<float>(me + o.P_PosX_Smooth, 0.f);
+        d.myPosFld[1] = Get<float>(me + o.P_PosY_Smooth, 0.f);
+        d.myPosFld[2] = Get<float>(me + o.P_PosZ_Smooth, 0.f);
+        EspCrumb::Set("call my get_Hp/MaxHp/Name", -1, me);
+        d.myHp = CallThis<float>(o.M_Hp, me, -1.f);
+        d.myMaxHp = CallThis<float>(o.M_MaxHp, me, -1.f);
+        Str(CallThis<uintptr_t>(o.M_Name, me, 0), d.myName, sizeof(d.myName));
+        if (!d.myName[0]) EspLog("WARN my name is empty -> check M_Name / Il2CppString layout (+0x10 len, +0x14 chars)");
+    }
+    const float mr = myYaw * 0.01745329f, ms = sinf(mr), mc = cosf(mr);
+
+    for (int i = 0; i < cache.n; i++) {
+        uintptr_t p = cache.obj[i];
+        EspCrumb::Set("player: validate", i, p);
+        // ตรวจซ้ำก่อนเรียกเมธอด: ยังเป็น PlayerEntity เดิม (class + entityId ตรง)
+        if (Ptr(p) != cls || Get<int64_t>(p + o.E_EntityId, -1) != cache.id[i]) {
+            d.fStale++; cache.nextScan = 0;
+            if (dbg && now >= d.nextStaleLog) { d.nextStaleLog = now + 2.0; EspLog("stale player #%d obj=0x%lx (class/id changed) -> rescan", i, (unsigned long)p); }
+            continue;
+        }
+        if (Get<bool>(p + o.P_IsLocalPlayer, false)) { d.fLocal++; continue; }
+        EspCrumb::Set("player: call get_IsAlive/IsDead", i, p);
+        if (!CallThis<bool>(o.M_IsAlive, p, false) || CallThis<bool>(o.M_IsDead, p, false)) { d.fDead++; continue; }
+
+        EspCrumb::Set("player: call get_PosX/Y/Z", i, p);
+        EspV3 pos{ CallThis<float>(o.M_PosX, p), CallThis<float>(o.M_PosY, p), CallThis<float>(o.M_PosZ, p) };
+        if (pos.x == 0.f && pos.y == 0.f && pos.z == 0.f) { d.fZero++; continue; }   // ยังไม่ spawn / ไม่มีตำแหน่ง
+        float dx = pos.x - mp.x, dy = pos.y - mp.y, dz = pos.z - mp.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+
+        // เก็บ 32 ตัวที่ใกล้สุด
+        EspEntity* en = nullptr;
+        if (f.count < ESP_MAX_ENTS) en = &f.ents[f.count++];
+        else {
+            int far = 0;
+            for (int k = 1; k < f.count; k++) if (f.ents[k].dist > f.ents[far].dist) far = k;
+            if (f.ents[far].dist <= dist) continue;
+            en = &f.ents[far];
+        }
+        *en = EspEntity();
+        en->dist = dist;
+
+        EspCrumb::Set("player: call Camera.WorldToScreenPoint", i, p);
+        EspV3 sf = W2S(cam, pos);
+        EspV3 sh = W2S(cam, EspV3{ pos.x, pos.y + kEspHeadHeight, pos.z });
+        en->onScreen = (sf.z > 0.f && sh.z > 0.f && sf.x > -pw * 0.2f && sf.x < pw * 1.2f && sf.y > -ph * 0.2f && sf.y < ph * 1.2f);
+        if (!en->onScreen) d.fOff++;
+        en->feet = ImVec2(sf.x * sx, (ph - sf.y) * sy);          // Unity: y ขึ้นจากล่างจอ -> ImGui: y ลงจากบนจอ
+        en->head = ImVec2(sh.x * sx, (ph - sh.y) * sy);
+        en->hasBones = false;                                     // ใช้กระดูกจำลองจากกรอบ
+        en->visible  = true;                                      // [TODO] ยังไม่มีข้อมูล occlusion ใน dump
+
+        EspCrumb::Set("player: call get_Hp/MaxHp", i, p);
+        en->hp    = CallThis<float>(o.M_Hp, p, 100.f);
+        en->maxHp = CallThis<float>(o.M_MaxHp, p, 100.f);
+        if (en->maxHp < 1.f) en->maxHp = 100.f;
+
+        EspCrumb::Set("player: call get_Name", i, p);
+        Str(CallThis<uintptr_t>(o.M_Name, p, 0), en->name, sizeof(en->name));
+        EspCrumb::Set("player: call get_CurrentWeaponTableId", i, p);
+        int64_t wid = CallThis<int64_t>(o.M_WeaponTableId, p, 0);
+        if (wid > 0) snprintf(en->weapon, sizeof(en->weapon), "#%lld", (long long)wid);   // dump ไม่มีตารางชื่ออาวุธ -> แสดง id
+
+        EspCrumb::Set("player: call get_TeamId/RotateY", i, p);
+        int64_t team = CallThis<int64_t>(o.M_TeamId, p, 0);
+        en->isTeam = (myTeam != 0 && team == myTeam);
+        if (en->isTeam) d.fTeam++;
+
+        // เรดาร์: (ขวา, หน้า) เทียบทิศที่เรากำลังหัน
+        en->rel = ImVec2(dx * mc - dz * ms, dx * ms + dz * mc);
+        float yaw = CallThis<float>(o.M_RotateY, p);
+        if (kEspYawRadians) yaw *= 57.29578f;
+        en->yaw = yaw - myYaw;
+    }
+
+    d.drawn = f.count;
+    if (scannedNow && f.count > 0) {                                  // สรุปผู้เล่นตัวแรกไว้ดูใน DEBUG
+        const EspEntity& e0 = f.ents[0];
+        snprintf(d.firstEnt, sizeof(d.firstEnt), "\"%s\" hp %.0f/%.0f  %.0fm  screen(%.0f,%.0f)%s", e0.name, e0.hp, e0.maxHp, e0.dist, e0.feet.x, e0.feet.y, e0.onScreen ? "" : " off-screen");
+        if (!e0.name[0]) EspLog("WARN player name empty -> check M_Name / Il2CppString layout");
+    } else if (f.count == 0) d.firstEnt[0] = 0;
+
+    int st = f.count > 0 ? ES_OK : (cache.n == 0 ? ES_NOPLAYERS : ES_FILTERED);
+    if (st == ES_OK) d.okFrames++;
+    EspSetStage(st);
+    if (dbg) d.fetchMs = EspNowMs() - t0;
+    return f.count > 0;
+}
+
+// ---- รายงาน (คัดลอก/บันทึกแล้วส่งต่อได้) ----------------------------------------
+inline void EspAp(std::string& s, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+inline void EspAp(std::string& s, const char* fmt, ...) {
+    char b[512];
+    va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
+    s += b;
+}
+inline std::string EspReport() {
+    EspDbg& d = D(); EspCfg& e = E(); GameData::Off& o = GameData::O();
+    std::string s;
+    EspAp(s, "=== ESP debug report ===\n");
+    EspAp(s, "uptime %.1fs  frames %lld  okFrames %lld\n", ImGui::GetTime(), d.frames, d.okFrames);
+    EspAp(s, "stage: %s (%d)\n", EspStageName(d.stage), d.stage);
+    EspAp(s, "demo=%d dbgOn=%d  kModule=%s fallbackMain=%d\n", (int)e.demo, (int)e.dbgOn, GameData::kModule, (int)GameData::kModuleFallbackMain);
+    EspAp(s, "image: %s\n", GameData::g_baseImage[0] ? GameData::g_baseImage : "(none)");
+    EspAp(s, "base 0x%lx  machMagic %s\n", (unsigned long)GameData::Base(), d.machOk ? "OK" : "BAD");
+    static const char* rn[6] = { "get_MyPlayerClient", "EM.get_Instance", "Camera.get_main", "Camera.W2S", "get_PosX", "get_Hp" };
+    const uintptr_t rv[6] = { o.M_MyPlayerClient, o.M_EM_GetInstance, o.M_CamMain, o.M_W2S, o.M_PosX, o.M_Hp };
+    for (int i = 0; i < 6; i++) EspAp(s, "RVA %-20s 0x%lx readable=%s\n", rn[i], (unsigned long)rv[i], d.rvaOk[i] ? "yes" : "NO");
+    EspAp(s, "me 0x%lx  class 0x%lx  camera 0x%lx  screen %dx%d\n", (unsigned long)d.me, (unsigned long)d.cls, (unsigned long)d.cam, d.pw, d.ph);
+    EspAp(s, "EntityManager 0x%lx  dict 0x%lx  entries 0x%lx\n", (unsigned long)d.em, (unsigned long)d.dict, (unsigned long)d.entries);
+    EspAp(s, "dict _count=%d  EM.Count=%d\n", d.dictCount, d.emCount);
+    EspAp(s, "layout: EM_Entities=0x%lx D_Entries=0x%lx D_Count=0x%lx A_First=0x%lx EntrySize=0x%lx key=0x%lx val=0x%lx\n",
+          (unsigned long)o.EM_Entities, (unsigned long)o.D_Entries, (unsigned long)o.D_Count, (unsigned long)o.A_First,
+          (unsigned long)o.D_EntrySize, (unsigned long)o.D_EntryKey, (unsigned long)o.D_EntryValue);
+    EspAp(s, "scan: entities=%d players=%d notPlayer=%d empty=%d  %.2fms (last %.1fs ago)\n", d.scanned, d.cached, d.sSkipClass, d.sSkipHash + d.sSkipNull, d.scanMs, ImGui::GetTime() - d.lastScanAt);
+    EspAp(s, "frame: drawn=%d stale=%d local=%d dead=%d zeroPos=%d team=%d offscreen=%d  fetch %.2fms\n", d.drawn, d.fStale, d.fLocal, d.fDead, d.fZero, d.fTeam, d.fOff, d.fetchMs);
+    EspAp(s, "me: \"%s\" hp %.0f/%.0f team %lld pos(%.1f, %.1f, %.1f) yaw %.1f\n", d.myName, d.myHp, d.myMaxHp, d.myTeam, d.myPos[0], d.myPos[1], d.myPos[2], d.myYaw);
+    EspAp(s, "my pos getter (%.1f, %.1f, %.1f)  field _Pos*_Smooth (%.1f, %.1f, %.1f)\n", d.myPos[0], d.myPos[1], d.myPos[2], d.myPosFld[0], d.myPosFld[1], d.myPosFld[2]);
+    if (d.yawRawMax >= d.yawRawMin) EspAp(s, "RotateY raw range seen: %.2f .. %.2f  (kEspYawRadians=%d)  %s\n", d.yawRawMin, d.yawRawMax, (int)kEspYawRadians,
+        (d.yawRawMax - d.yawRawMin > 1.f && d.yawRawMax < 6.4f && d.yawRawMin > -6.4f && !kEspYawRadians) ? "<== looks like RADIANS, set kEspYawRadians=true" : "");
+    if (d.firstEnt[0]) EspAp(s, "nearest: %s\n", d.firstEnt);
+    if (EspCrumb::prev[0]) EspAp(s, "previous run last step: %s (player #%d obj 0x%llx)%s\n", EspCrumb::prev, EspCrumb::prevIdx, EspCrumb::prevObj, EspCrumb::PrevCrashed() ? "   <== stopped here" : "");
+    EspAp(s, "--- log (%d) ---\n", d.logCount);
+    for (int i = 0; i < d.logCount; i++) { s += EspLogLine(i); s += "\n"; }
+    return s;
+}
+
+inline const char* g_dbgToast = nullptr;
+inline double g_dbgToastUntil = 0;
+inline void EspToast(const char* t) { g_dbgToast = t; g_dbgToastUntil = ImGui::GetTime() + 2.5; }
+
+inline void EspReportCopy() {
+    std::string r = EspReport();
+    [UIPasteboard generalPasteboard].string = [NSString stringWithUTF8String:r.c_str()] ?: @"";
+    EspToast(Tr(DB_COPIED));
+}
+inline void EspReportSave() {
+    std::string r = EspReport();
+    NSString* dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString* path = [dir stringByAppendingPathComponent:@"ArssEspDebug.txt"];
+    NSString* txt = [NSString stringWithUTF8String:r.c_str()] ?: @"";
+    BOOL ok = dir && [txt writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    EspToast(ok ? Tr(DB_SAVED) : Tr(DB_SAVEFAIL));
+}
+
+// หน้าจอ: ข้อความสั้น ๆ มุมซ้าย (เปิดจากสวิตช์ "แสดงดีบักบนจอ")
+inline void EspDbgOverlay() {
+    EspDbg& d = D();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImGuiIO& io = ImGui::GetIO();
+    char l[5][128];
+    snprintf(l[0], 128, "ESP: %s", EspStageName(d.stage));
+    snprintf(l[1], 128, "players %d  drawn %d  entities %d  dict %d/%d", d.cached, d.drawn, d.scanned, d.dictCount, d.emCount);
+    snprintf(l[2], 128, "dead %d  zero %d  team %d  off %d  stale %d", d.fDead, d.fZero, d.fTeam, d.fOff, d.fStale);
+    snprintf(l[3], 128, "fetch %.2fms  scan %.2fms  base 0x%lx", d.fetchMs, d.scanMs, (unsigned long)GameData::Base());
+    snprintf(l[4], 128, "me \"%s\" hp %.0f  (%.0f, %.0f, %.0f)", d.myName, d.myHp, d.myPos[0], d.myPos[1], d.myPos[2]);
+    ImFont* font = ImGui::GetFont();
+    float fs = ImGui::GetFontSize() * 0.70f, y = io.DisplaySize.y * 0.30f, x = U(10.f), wmax = 0.f;
+    for (int i = 0; i < 5; i++) wmax = ImMax(wmax, font->CalcTextSizeA(fs, FLT_MAX, 0.f, l[i]).x);
+    dl->AddRectFilled(ImVec2(x - 4, y - 3), ImVec2(x + wmax + 6, y + 5 * (fs + 2) + 3), IM_COL32(0, 0, 0, 140), 4.f);
+    for (int i = 0; i < 5; i++)
+        dl->AddText(font, fs, ImVec2(x, y + i * (fs + 2)), (i == 0 && d.stage != ES_OK) ? IM_COL32(255, 190, 90, 255) : IM_COL32(210, 235, 255, 255), l[i]);
+}
+
+// แผง DEBUG ในหน้า SETTINGS
+inline void PageDebugPanel(float w) {
+    EspCfg& e = E(); EspDbg& d = D();
+    const ImVec4 white(0.93f, 0.93f, 0.97f, 1.f), bad(1.f, 0.45f, 0.40f, 1.f), warn(1.f, 0.78f, 0.35f, 1.f);
+    BeginPanel(Tr(P_DEBUG), w);
+    if (Check(Tr(DB_LOG), &e.dbgOn)) EspSave(e);
+    if (Check(Tr(DB_SCREEN), &e.dbgScreen)) EspSave(e);
+
+    ImGui::PushTextWrapPos(0.f);
+    ImGui::TextColored(d.stage == ES_OK ? kOK : (d.stage == ES_NOTRUN ? kMuted : warn), "%s", EspStageName(d.stage));
+    ImGui::PopTextWrapPos();
+
+    char b[96];
+    snprintf(b, sizeof(b), "0x%lx", (unsigned long)GameData::Base());
+    InfoRow("base", b, GameData::Base() ? white : bad);
+    InfoRow("mach-o / RVA", (d.machOk && d.rvaOk[0] && d.rvaOk[1] && d.rvaOk[2] && d.rvaOk[3] && d.rvaOk[4] && d.rvaOk[5]) ? "OK" : "check", (d.machOk && d.rvaOk[0] && d.rvaOk[3]) ? kOK : warn);
+    snprintf(b, sizeof(b), "0x%lx", (unsigned long)d.me);
+    InfoRow("my player", b, d.me ? white : warn);
+    snprintf(b, sizeof(b), "0x%lx  %dx%d", (unsigned long)d.cam, d.pw, d.ph);
+    InfoRow("camera", b, d.cam ? white : warn);
+    snprintf(b, sizeof(b), "%d / %d", d.dictCount, d.emCount);
+    bool dictOk = d.dictCount >= 0 && d.emCount >= 0 && d.dictCount >= d.emCount && d.dictCount <= d.emCount + 64 + d.emCount / 4;
+    InfoRow("dict _count / Count", b, dictOk ? kOK : warn);
+    snprintf(b, sizeof(b), "%d  (of %d)", d.cached, d.scanned);
+    InfoRow("players", b, white);
+    snprintf(b, sizeof(b), "%d  dead %d  zero %d", d.drawn, d.fDead, d.fZero);
+    InfoRow("drawn", b, white);
+    snprintf(b, sizeof(b), "%.2f ms", d.fetchMs);
+    InfoRow("fetch", b, white);
+    if (d.myName[0] || d.myHp != 0.f) {
+        snprintf(b, sizeof(b), "%s  %.0f/%.0f", d.myName[0] ? d.myName : "(no name)", d.myHp, d.myMaxHp);
+        InfoRow("me", b, d.myName[0] ? white : warn);
+    }
+    if (d.firstEnt[0]) { ImGui::PushTextWrapPos(0.f); ImGui::TextColored(kMuted, "%s", d.firstEnt); ImGui::PopTextWrapPos(); }
+
+    if (EspCrumb::PrevCrashed()) {
+        char c[200];
+        snprintf(c, sizeof(c), "%s: %s (#%d)", Tr(DB_PREV), EspCrumb::prev, EspCrumb::prevIdx);
+        ImGui::PushTextWrapPos(0.f); ImGui::TextColored(bad, "%s", c); ImGui::PopTextWrapPos();
+    }
+
+    ImGui::Spacing();
+    if (ActionButton(Tr(DB_COPY), ImVec2(-1, U(32.f)))) EspReportCopy();
+    if (ActionButton(Tr(DB_SAVE), ImVec2(-1, U(32.f)))) EspReportSave();
+    if (ActionButton(Tr(DB_CLEAR), ImVec2(-1, U(32.f)))) EspLogClear();
+    if (g_dbgToast && ImGui::GetTime() < g_dbgToastUntil) { ImGui::PushTextWrapPos(0.f); ImGui::TextColored(kOK, "%s", g_dbgToast); ImGui::PopTextWrapPos(); }
+
+    if (d.logCount > 0) {                                           // log ล่าสุด 8 บรรทัด
+        ImGui::Spacing();
+        ImGui::SetWindowFontScale(0.78f);
+        ImGui::PushTextWrapPos(0.f);
+        int from = d.logCount > 8 ? d.logCount - 8 : 0;
+        for (int i = from; i < d.logCount; i++) ImGui::TextColored(strstr(EspLogLine(i), "WARN") ? warn : kMuted, "%s", EspLogLine(i));
+        ImGui::PopTextWrapPos();
+        ImGui::SetWindowFontScale(1.0f);
+    }
+    ImGui::Spacing();
+    NoteText(Tr(DB_NOTE));
+    EndPanel();
 }
 
 // ------------------------------------------------------------
@@ -507,6 +1045,7 @@ inline void DrawEsp(float countY) {
     f.count = 0;
     bool ok = e.demo ? (EspDemo(f), true) : EspFetch(f);
     g_espActive = ok && f.count > 0;
+    if (e.dbgScreen) EspDbgOverlay();
     if (!g_espActive) return;
 
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
