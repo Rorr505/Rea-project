@@ -1,4 +1,4 @@
-name: Build UEDumper
+name: Build RustMobile
 on:
   push:
     branches: [main]
@@ -22,5 +22,5 @@ jobs:
         run: make FINALPACKAGE=1
       - uses: actions/upload-artifact@v4
         with:
-          name: UEDumper-dylib
-          path: .theos/obj/UEDumper.dylib
+          name: RustMobile-dylib
+          path: .theos/obj/RustMobile.dylib
