@@ -1,18 +1,24 @@
 TARGET := iphone:clang:latest:14.0
-ARCHS = arm64
+ARCHS = arm64 arm64e
+DEBUG = 0
+
 include $(THEOS)/makefiles/common.mk
 
-LIBRARY_NAME = UEDumper
+# ชื่อต้องตรงกับ workflow: .theos/obj/RustMobile.dylib
+LIBRARY_NAME = RustMobile
 
-UEDumper_FILES = Tweak.mm imgui/imgui.cpp imgui/imgui_draw.cpp imgui/imgui_tables.cpp imgui/imgui_widgets.cpp imgui/backends/imgui_impl_metal.mm
+# ImGui ถูก clone มาไว้ที่ ./imgui ตอน build (v1.91.9)
+# ไฟล์หลักของคุณ = Tweak_UI_ESP.mm  (เปลี่ยนชื่อจาก .txt แล้ว)
+RustMobile_FILES = Tweak_UI_ESP.mm \
+	imgui/imgui.cpp \
+	imgui/imgui_draw.cpp \
+	imgui/imgui_tables.cpp \
+	imgui/imgui_widgets.cpp \
+	imgui/backends/imgui_impl_metal.mm
 
-UEDumper_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-uninitialized-const-pointer -Wno-error -Iimgui -Iimgui/backends
-UEDumper_CCFLAGS = -std=c++17
-UEDumper_FRAMEWORKS = UIKit Foundation Metal MetalKit QuartzCore
-UEDumper_LDFLAGS = -Wl,-not_for_dyld_shared_cache -Wl,-no_warn_inits
+RustMobile_CFLAGS = -fobjc-arc -I. -Iimgui -Iimgui/backends \
+	-Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
+RustMobile_CCFLAGS = -std=c++17
+RustMobile_FRAMEWORKS = UIKit Foundation Metal MetalKit QuartzCore
 
 include $(THEOS_MAKE_PATH)/library.mk
-
-# after build: show what the dylib links to (must NOT list CydiaSubstrate)
-after-all::
-	@otool -L $(THEOS_OBJ_DIR)/UEDumper.dylib
