@@ -17,7 +17,8 @@ RustMobile_FILES = Tweak_UI_ESP.mm \
 	imgui/backends/imgui_impl_metal.mm
 
 RustMobile_CFLAGS = -fobjc-arc -I. -Iimgui -Iimgui/backends \
-	-Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function
+	-Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function \
+	-Wno-unknown-warning-option -Wno-uninitialized-const-pointer
 RustMobile_CCFLAGS = -std=c++17
 RustMobile_FRAMEWORKS = UIKit Foundation Metal MetalKit QuartzCore
 
