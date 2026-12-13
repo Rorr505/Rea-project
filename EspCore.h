@@ -6,13 +6,11 @@
 //    - Draw() เรียก  DrawEsp(top)  และ  if (g_espActive) g_fast = true  แล้ว
 //
 //  ส่วนที่ต้องใส่เอง:  EspFetch()  (หัวข้อ C)   ตาราง offset/RVA อยู่หัวข้อ B
-//  kEspDemo = true  -> ข้อมูลจำลองไว้ดูหน้าตา
+//  สวิตช์ "Preview (demo)" ในแท็บ ESP = ข้อมูลจำลองไว้ดูหน้าตา (ปกติปิด จอจะเหมือนเดิม)
 //  การตั้งค่าบันทึกอัตโนมัติ (NSUserDefaults)
 // ============================================================
 #pragma once
 // NOTE: included INSIDE namespace ArssMenu - do not #include system headers here (they are in Tweak_UI_ESP).
-
-static constexpr bool kEspDemo = true;     // true = ข้อมูลจำลอง / false = EspFetch() จริง
 
 // ------------------------------------------------------------
 //  A) SETTINGS
@@ -35,6 +33,7 @@ struct EspCfg {
     // radar
     float radarSize = 1.0f, radarRange = 150.f;
     int   radarPos = 0;                                              // 0 TL 1 TR 2 BL 3 BR
+    bool  demo = false;                                              // true = ตัวอย่างจำลอง (ปกติปิด)
     int   preset = 1;
 };
 
@@ -54,7 +53,7 @@ inline EspCfg& E() {
 
 // ชุดสำเร็จรูป: 0 เรียบง่าย / 1 สมดุล (ค่าเริ่มต้น) / 2 ครบ   (คงสีที่เลือกไว้)
 inline void EspApplyPreset(EspCfg& e, int p) {
-    EspCfg d; d.preset = p; d.color = e.color;
+    EspCfg d; d.preset = p; d.color = e.color; d.demo = e.demo;
     if (p == 0) {
         d.name = false; d.distance = false; d.arrow = true; d.radar = false; d.count = false;
         d.boxStyle = 1; d.thick = 1.1f; d.labelMax = 4.f; d.opacity = 0.85f;
@@ -78,6 +77,7 @@ inline void PageEsp(float avail) {
             BeginPanel(Tr(P_E_PRESET), w);
             if (ComboRow(Tr(E_PRESET), &e.preset, preItems, 3)) EspApplyPreset(e, e.preset);
             if (ActionButton(Tr(E_RESET), ImVec2(-1, U(32.f)))) EspApplyPreset(e, 1);
+            Check(Tr(E_DEMO), &e.demo);
             EndPanel();
 
             BeginPanel(Tr(P_E_FEAT), w);
@@ -505,7 +505,7 @@ inline void DrawEsp(float countY) {
     EspCfg& e = E();
     static EspFrame f;
     f.count = 0;
-    bool ok = kEspDemo ? (EspDemo(f), true) : EspFetch(f);
+    bool ok = e.demo ? (EspDemo(f), true) : EspFetch(f);
     g_espActive = ok && f.count > 0;
     if (!g_espActive) return;
 
