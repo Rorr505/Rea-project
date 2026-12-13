@@ -34,6 +34,16 @@
 #include <string.h>
 #include <stdint.h>
 #include <mach-o/dyld.h>     // EspCore.h: หา base ของโมดูลตอนรัน
+#include <mach/mach.h>         // EspCore.h: vm_read_overwrite (อ่านหน่วยความจำแบบไม่ crash)
+#include <stdarg.h>
+#include <string>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/mman.h>        // EspCore.h: breadcrumb file (รอด crash)
+#if __has_include(<ptrauth.h>)
+#include <ptrauth.h>         // EspCore.h: arm64e - sign function pointer ก่อนเรียกเมธอดเกม
+#endif
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -151,7 +161,18 @@ inline bool g_thaiOK = false;      // set when a Thai-capable font was merged in
     X(ST_DISPLAY,   "Display", "หน้าจอ") \
     X(ST_OK,        "ready", "พร้อม") \
     X(ST_WAIT,      "waiting", "กำลังรอ") \
-    X(APP_SUB,      "Version 1.0.0", "เวอร์ชัน 1.0.0") \
+    X(P_DEBUG,      "DEBUG",    "ดีบัก") \
+    X(DB_LOG,       "Debug log", "บันทึกดีบัก") \
+    X(DB_SCREEN,    "Show debug on screen", "แสดงดีบักบนจอ") \
+    X(DB_COPY,      "Copy report", "คัดลอกรายงาน") \
+    X(DB_SAVE,      "Save report to file", "บันทึกรายงานเป็นไฟล์") \
+    X(DB_CLEAR,     "Clear log", "ล้างบันทึก") \
+    X(DB_COPIED,    "Copied to clipboard", "คัดลอกแล้ว") \
+    X(DB_SAVED,     "Saved: Documents/ArssEspDebug.txt", "บันทึกแล้ว: Documents/ArssEspDebug.txt") \
+    X(DB_SAVEFAIL,  "Save failed", "บันทึกไม่สำเร็จ") \
+    X(DB_PREV,      "Previous run stopped at", "รอบก่อนหยุดที่") \
+    X(DB_NOTE,      "If something goes wrong: Copy report, then paste it to the assistant.", "ถ้ามีอะไรผิดพลาด: กดคัดลอกรายงาน แล้ววางให้ผู้ช่วยดู") \
+    X(APP_SUB,      "Rust Mobile", "Rust Mobile") \
     X(ABOUT_1,      "KrythonZ menu v1.0.0", "เมนู KrythonZ v1.0.0") \
     X(ABOUT_2,      "ImGui + Metal / iOS dylib", "ImGui + Metal / ไดลิบ iOS") \
     X(ABOUT_3,      "UI only - no cheat functions", "เฉพาะ UI - ไม่มีฟังก์ชันโกง")
@@ -169,9 +190,89 @@ static const char* const kText[STR_COUNT][2] = {
 #undef X
 };
 
+// ---------------- Thai mark fix ----------------
+// ImGui does no text shaping: Thai vowels/tone marks that sit above or below a consonant are drawn as ordinary
+// glyphs that advance the cursor, so they "float" to the right of the letter (and tone marks never stack above a vowel).
+// Fix: after the atlas is built we add shifted copies of every combining mark (zero advance, centred on the previous
+// consonant; raised / moved left / lowered variants) at private-use code points, and ThaiShape() rewrites each Thai
+// string to use them. Only ImGui < 1.92 (legacy atlas); on newer versions the text is left unchanged.
+inline bool g_thaiShapeOK = false;
+static constexpr unsigned kThaiPuaBase = 0xE800;       // + (mark - 0x0E30) * 4 + variant   (0 plain, 1 raised, 2 left, 3 lowered)
+
+inline bool IsThaiMark(unsigned c) { return c == 0x0E31 || (c >= 0x0E34 && c <= 0x0E3A) || (c >= 0x0E47 && c <= 0x0E4E); }
+
+inline std::string ThaiShape(const char* in) {
+    std::string out;
+    if (!in) return out;
+    unsigned base = 0, prevMark = 0;
+    for (const unsigned char* p = (const unsigned char*)in; *p; ) {
+        unsigned c; int n;
+        if (*p < 0x80)                 { c = *p;                                                              n = 1; }
+        else if ((*p & 0xE0) == 0xC0)  { c = ((*p & 0x1F) << 6)  | (p[1] & 0x3F);                            n = 2; }
+        else if ((*p & 0xF0) == 0xE0)  { c = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);   n = 3; }
+        else                           { out.append((const char*)p, 4); p += 4; base = prevMark = 0; continue; }
+        if (!g_thaiShapeOK || !IsThaiMark(c)) {
+            out.append((const char*)p, n); p += n;
+            if (!IsThaiMark(c)) { base = c; prevMark = 0; }
+            continue;
+        }
+        p += n;
+        int v = 0;
+        const bool tone  = (c >= 0x0E48 && c <= 0x0E4C);
+        const bool upper = (c == 0x0E31 || (c >= 0x0E34 && c <= 0x0E37) || c == 0x0E47 || c == 0x0E4D);
+        if (tone) {
+            bool afterUpper = (prevMark == 0x0E31 || (prevMark >= 0x0E34 && prevMark <= 0x0E37) || prevMark == 0x0E47 || prevMark == 0x0E4D);
+            if (afterUpper) v = 1;                                                                     // tone mark above an upper vowel
+            else if (base == 0x0E1B || base == 0x0E1D || base == 0x0E1F || base == 0x0E2C) v = 2;      // tall consonant (ป ฝ ฟ ฬ): move left
+        } else if (!upper && (base == 0x0E0D || base == 0x0E10)) v = 3;                                // lower vowel under ญ ฐ: move down
+        unsigned pua = kThaiPuaBase + (c - 0x0E30) * 4 + v;
+        out += (char)(0xE0 | (pua >> 12));
+        out += (char)(0x80 | ((pua >> 6) & 0x3F));
+        out += (char)(0x80 | (pua & 0x3F));
+        prevMark = c;
+    }
+    return out;
+}
+
+#if defined(IMGUI_VERSION_NUM) && IMGUI_VERSION_NUM < 19200
+inline bool BuildThaiMarks(ImFont* f) {
+    if (!f) return false;
+    const ImFontGlyph* gk = f->FindGlyphNoFallback((ImWchar)0x0E01);
+    if (!gk) return false;
+    const float A = gk->AdvanceX;
+    const ImFontGlyph* gv = f->FindGlyphNoFallback((ImWchar)0x0E34);
+    const float vh = gv ? (gv->Y1 - gv->Y0) : A * 0.4f;
+    bool any = false;
+    for (unsigned m = 0x0E30; m <= 0x0E4F; m++) {
+        if (!IsThaiMark(m)) continue;
+        const ImFontGlyph* g = f->FindGlyphNoFallback((ImWchar)m);
+        if (!g) continue;
+        const ImFontGlyph src = *g;                                   // copy: AddGlyph may reallocate the glyph array
+        const float w = src.X1 - src.X0, x0 = -(A + w) * 0.5f;        // centred over the previous consonant
+        for (int v = 0; v < 4; v++) {
+            float dx = 0.f, dy = 0.f;
+            if (v == 1) dy = -vh * 0.95f;
+            if (v == 2) dx = -A * 0.28f;
+            if (v == 3) dy = A * 0.30f;
+            f->AddGlyph(nullptr, (ImWchar)(kThaiPuaBase + (m - 0x0E30) * 4 + v),
+                        x0 + dx, src.Y0 + dy, x0 + dx + w, src.Y1 + dy, src.U0, src.V0, src.U1, src.V1, 0.0f);
+            any = true;
+        }
+    }
+    if (any) f->BuildLookupTable();
+    return any;
+}
+#endif
+
 // text in the current language (falls back to English when no Thai font was found)
 inline const char* Tr(StrId id) {
     int l = (S().lang == 1 && g_thaiOK) ? 1 : 0;
+    if (l == 1 && g_thaiShapeOK) {
+        static std::string cache[STR_COUNT];
+        static bool done[STR_COUNT] = {};
+        if (!done[id]) { cache[id] = ThaiShape(kText[id][1]); done[id] = true; }
+        return cache[id].c_str();
+    }
     return kText[id][l];
 }
 
@@ -530,6 +631,9 @@ inline void StatusLine(const char* label, bool ok) {
     InfoRow(label, ok ? Tr(ST_OK) : Tr(ST_WAIT), ok ? kOK : kStatus);
 }
 
+// ---------------- ESP tab (settings page + overlay renderer + game-data slots) ----------------
+#include "EspCore.h"
+
 // ---------------- SETTINGS page ----------------
 //   left column :  LANGUAGE, MENU
 //   right column:  STATUS,   ABOUT
@@ -561,6 +665,8 @@ inline void PageSettings(float avail) {
             InfoRow(Tr(ST_DISPLAY), buf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
             EndPanel();
 
+            PageDebugPanel(w);
+
             BeginPanel(Tr(P_ABOUT), w);
             ImGui::TextColored(ImVec4(0.93f, 0.93f, 0.97f, 1.f), "%s", Tr(ABOUT_1));
             ImGui::TextColored(kMuted, "%s", Tr(ABOUT_2));
@@ -568,9 +674,6 @@ inline void PageSettings(float avail) {
             EndPanel();
         });
 }
-
-// ---------------- ESP tab (settings page + overlay renderer + game-data slots) ----------------
-#include "EspCore.h"
 
 // ---------------- top-center pill: [logo] . MENU  (tap = open/close menu) ----------------
 inline float DrawPill() {   // returns bottom y of pill
@@ -932,6 +1035,12 @@ inline bool HitTest(float x, float y) {
             }
         }
     }
+#if defined(IMGUI_VERSION_NUM) && IMGUI_VERSION_NUM < 19200
+    if (ArssMenu::g_thaiOK) {                         // Thai marks: add the shifted glyph copies (see ThaiShape)
+        io.Fonts->Build();
+        ArssMenu::g_thaiShapeOK = ArssMenu::BuildThaiMarks(io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0] : nullptr);
+    }
+#endif
     io.FontGlobalScale = 1.0f / sc;
 
     ArssMenu::ApplyStyle();
