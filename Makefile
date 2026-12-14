@@ -4,12 +4,11 @@ DEBUG = 0
 
 include $(THEOS)/makefiles/common.mk
 
-# ชื่อต้องตรงกับ workflow: .theos/obj/RustMobile.dylib
 LIBRARY_NAME = RustMobile
 
-# ImGui ถูก clone มาไว้ที่ ./imgui ตอน build (v1.91.9)
-# ไฟล์หลักของคุณ = Tweak_UI_ESP.mm  (เปลี่ยนชื่อจาก .txt แล้ว)
 RustMobile_FILES = Tweak_UI_ESP.mm \
+	TSSBypass.m \
+	fishhook.c \
 	imgui/imgui.cpp \
 	imgui/imgui_draw.cpp \
 	imgui/imgui_tables.cpp \
