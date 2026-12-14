@@ -53,6 +53,10 @@
 #include "imgui_impl_metal.h"
 extern bool g_bypassReady;
 extern int  g_bypassHookCount;
+extern int  g_blockedPathCount;
+extern int  g_hiddenImageCount;
+extern int  g_sysctlBlockCount;
+extern bool g_aceIsCheatHooked;
 
 // hide the overlay while the screen is being recorded / mirrored (screenshots still show it)
 static bool gHideOnCapture = true;
@@ -664,19 +668,47 @@ inline void PageSettings(float avail) {
         [&](float w) {
             ImGuiIO& io = ImGui::GetIO();
             BeginPanel(Tr(P_STATUS), w);
-            StatusLine(Tr(ST_OVERLAY), true);
-            StatusLine(Tr(ST_FONT), g_thaiOK);
-            StatusLine(Tr(ST_HOOK), gSubstrateFound);
-            StatusLine(Tr(ST_BYPASS), g_bypassReady);
-            {
-                char hbuf[16];
-                snprintf(hbuf, sizeof(hbuf), "%d", g_bypassHookCount);
-                InfoRow(Tr(ST_HOOKS), hbuf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
-            }
-            char buf[48];
-            snprintf(buf, sizeof(buf), "%.0f x %.0f  @%.0fx", io.DisplaySize.x, io.DisplaySize.y, io.DisplayFramebufferScale.x);
-            InfoRow(Tr(ST_DISPLAY), buf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
-            EndPanel();
+
+StatusLine(Tr(ST_OVERLAY), true);
+StatusLine(Tr(ST_FONT), g_thaiOK);
+StatusLine(Tr(ST_HOOK), gSubstrateFound);
+
+// ===== Bypass real status =====
+if (g_bypassReady) {
+    InfoRow("Bypass", "Installed", ImVec4(0.30f, 0.95f, 0.45f, 1.f));
+} else {
+    InfoRow("Bypass", "Not ready", ImVec4(0.95f, 0.35f, 0.35f, 1.f));
+}
+
+char hbuf[32];
+snprintf(hbuf, sizeof(hbuf), "%d hooks", g_bypassHookCount);
+InfoRow("Hooks", hbuf, ImVec4(0.85f, 0.85f, 0.90f, 1.f));
+
+// ตัวนับจริง
+char bbuf[48];
+snprintf(bbuf, sizeof(bbuf), "%d blocked", g_blockedPathCount);
+InfoRow("Path block", bbuf, g_blockedPathCount > 0 ?
+        ImVec4(0.30f, 0.95f, 0.45f, 1.f) : ImVec4(0.70f, 0.70f, 0.75f, 1.f));
+
+snprintf(bbuf, sizeof(bbuf), "%d hidden", g_hiddenImageCount);
+InfoRow("Image hide", bbuf, g_hiddenImageCount > 0 ?
+        ImVec4(0.30f, 0.95f, 0.45f, 1.f) : ImVec4(0.70f, 0.70f, 0.75f, 1.f));
+
+snprintf(bbuf, sizeof(bbuf), "%d blocked", g_sysctlBlockCount);
+InfoRow("Sysctl", bbuf, g_sysctlBlockCount > 0 ?
+        ImVec4(0.30f, 0.95f, 0.45f, 1.f) : ImVec4(0.70f, 0.70f, 0.75f, 1.f));
+
+if (g_aceIsCheatHooked) {
+    InfoRow("ACE ischeat", "Found", ImVec4(0.30f, 0.95f, 0.45f, 1.f));
+} else {
+    InfoRow("ACE ischeat", "Not found", ImVec4(0.95f, 0.70f, 0.20f, 1.f));
+}
+
+char buf[48];
+snprintf(buf, sizeof(buf), "%.0f x %.0f  @%.0fx", io.DisplaySize.x, io.DisplaySize.y, io.DisplayFramebufferScale.x);
+InfoRow(Tr(ST_DISPLAY), buf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
+
+EndPanel();
 
             PageDebugPanel(w);
 
