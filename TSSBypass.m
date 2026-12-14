@@ -72,7 +72,7 @@ static BOOL image_hidden(const char *n) {
     static const char *bad[] = {
         "TSSBypass", "Frida", "frida", "CydiaSubstrate", "Substrate", "Substitute",
         "libhooker", "ElleKit", "ellekit", "TweakInject", "cycript", "Dopamine",
-        "Cheat", "cheat", "Hack", "flex", "Flex", "Tweak", NULL
+        "Cheat", "cheat", "Hack", "flex", "Flex", "Tweak", "RustMobile", NULL
     };
     for (int i = 0; bad[i]; i++) if (strcasestr(n, bad[i])) return YES;
     return NO;
