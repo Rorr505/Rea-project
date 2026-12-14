@@ -48,6 +48,8 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_metal.h"
+extern bool g_bypassReady;
+extern int  g_bypassHookCount;
 
 // hide the overlay while the screen is being recorded / mirrored (screenshots still show it)
 static bool gHideOnCapture = true;
@@ -657,12 +659,23 @@ inline void PageSettings(float avail) {
         [&](float w) {
             ImGuiIO& io = ImGui::GetIO();
             BeginPanel(Tr(P_STATUS), w);
-            StatusLine(Tr(ST_OVERLAY), true);
-            StatusLine(Tr(ST_FONT), g_thaiOK);
-            StatusLine(Tr(ST_HOOK), gSubstrateFound);
-            char buf[48];
-            snprintf(buf, sizeof(buf), "%.0f x %.0f  @%.0fx", io.DisplaySize.x, io.DisplaySize.y, io.DisplayFramebufferScale.x);
-            InfoRow(Tr(ST_DISPLAY), buf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
+StatusLine(Tr(ST_OVERLAY), true);
+StatusLine(Tr(ST_FONT), g_thaiOK);
+StatusLine(Tr(ST_HOOK), gSubstrateFound);
+
+// Bypass status
+if (g_bypassReady) {
+    InfoRow("Bypass", "Working", ImVec4(0.30f, 0.95f, 0.45f, 1.f));
+    char hbuf[32];
+    snprintf(hbuf, sizeof(hbuf), "%d hooks", g_bypassHookCount);
+    InfoRow("Hooks", hbuf, ImVec4(0.85f, 0.85f, 0.90f, 1.f));
+} else {
+    InfoRow("Bypass", "Not ready", ImVec4(0.95f, 0.35f, 0.35f, 1.f));
+}
+
+char buf[48];
+snprintf(buf, sizeof(buf), "%.0f x %.0f  @%.0fx", io.DisplaySize.x, io.DisplaySize.y, io.DisplayFramebufferScale.x);
+InfoRow(Tr(ST_DISPLAY), buf, ImVec4(0.93f, 0.93f, 0.97f, 1.f));
             EndPanel();
 
             PageDebugPanel(w);
