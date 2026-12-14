@@ -22,6 +22,8 @@
 #import <fcntl.h>
 #import <stdarg.h>
 #include "fishhook.h"
+bool g_bypassReady = false;
+int  g_bypassHookCount = 0;
 
 #pragma mark - รายการ path / ชื่อ image ที่ ACE ใช้ตรวจ jailbreak
 
@@ -245,5 +247,7 @@ __attribute__((constructor)) static void tss_bypass_init(void) {
             {"pthread_getname_np", (void *)h_pthread_getname_np, (void **)&o_pthread_getname_np},
         };
         rebind_symbols(rb, sizeof(rb) / sizeof(rb[0]));
+        g_bypassReady = true;
+g_bypassHookCount = (int)(sizeof(rb) / sizeof(rb[0]));
     }
 }
