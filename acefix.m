@@ -78,22 +78,22 @@ static void    *(*orig_dlopen)(const char *, int);
 static int fake_stat(const char *path, struct stat *buf)
 {
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_stat(path, buf);
+    return orig_stat ? orig_stat(path, buf) : -1;
 }
 static int fake_lstat(const char *path, struct stat *buf)
 {
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_lstat(path, buf);
+    return orig_lstat ? orig_lstat(path, buf) : -1;
 }
 static int fake_access(const char *path, int mode)
 {
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_access(path, mode);
+    return orig_access ? orig_access(path, mode) : -1;
 }
 static int fake_faccessat(int fd, const char *path, int mode, int flags)
 {
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_faccessat(fd, path, mode, flags);
+    return orig_faccessat ? orig_faccessat(fd, path, mode, flags) : -1;
 }
 static int fake_open(const char *path, int flags, ...)
 {
@@ -104,7 +104,7 @@ static int fake_open(const char *path, int flags, ...)
         va_end(ap);
     }
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_open(path, flags, m);
+    return orig_open ? orig_open(path, flags, m) : -1;
 }
 static int fake_openat(int fd, const char *path, int flags, ...)
 {
@@ -115,32 +115,32 @@ static int fake_openat(int fd, const char *path, int flags, ...)
         va_end(ap);
     }
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_openat(fd, path, flags, m);
+    return orig_openat ? orig_openat(fd, path, flags, m) : -1;
 }
 static int fake_statfs(const char *path, struct statfs *buf)
 {
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_statfs(path, buf);
+    return orig_statfs ? orig_statfs(path, buf) : -1;
 }
 static FILE *fake_fopen(const char *path, const char *mode)
 {
     if (is_jail_path(path)) { errno = ENOENT; return NULL; }
-    return orig_fopen(path, mode);
+    return orig_fopen ? orig_fopen(path, mode) : NULL;
 }
 static DIR *fake_opendir(const char *path)
 {
     if (is_jail_path(path)) { errno = ENOENT; return NULL; }
-    return orig_opendir(path);
+    return orig_opendir ? orig_opendir(path) : NULL;
 }
 static char *fake_realpath(const char *path, char *resolved)
 {
     if (is_jail_path(path)) { errno = ENOENT; return NULL; }
-    return orig_realpath(path, resolved);
+    return orig_realpath ? orig_realpath(path, resolved) : NULL;
 }
 static ssize_t fake_readlink(const char *path, char *buf, size_t len)
 {
     if (is_jail_path(path)) { errno = ENOENT; return -1; }
-    return orig_readlink(path, buf, len);
+    return orig_readlink ? orig_readlink(path, buf, len) : -1;
 }
 
 // ---------------------------------------------------------------- anti-debug / enum
@@ -152,7 +152,7 @@ static int fake_ptrace(int request, pid_t pid, caddr_t addr, int data)
         return 0;
     }
 #endif
-    return orig_ptrace(request, pid, addr, data);
+    return orig_ptrace ? orig_ptrace(request, pid, addr, data) : 0;
 }
 
 static int fake_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
@@ -163,7 +163,7 @@ static int fake_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp,
         if (oldp && oldlenp) { *oldlenp = 0; }
         return 0;
     }
-    return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+    return orig_sysctl ? orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen) : -1;
 }
 
 static int fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
@@ -184,7 +184,7 @@ static int fake_sysctlbyname(const char *name, void *oldp, size_t *oldlenp,
         errno = ENOMEM;
         return -1;
     }
-    return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
+    return orig_sysctlbyname ? orig_sysctlbyname(name, oldp, oldlenp, newp, newlen) : -1;
 }
 
 static void *fake_dlopen(const char *path, int mode)
@@ -198,7 +198,7 @@ static void *fake_dlopen(const char *path, int mode)
             NSLog(@"[acefix] blocked dlopen %s", path);
             return NULL;
         }
-    return orig_dlopen(path, mode);
+    return orig_dlopen ? orig_dlopen(path, mode) : NULL;
 }
 
 #if ACEFIX_HIDE_IMAGES
@@ -219,18 +219,18 @@ static void locate_self(void)
 
 static uint32_t fake_image_count(void)
 {
-    uint32_t n = orig_image_count();
+    uint32_t n = orig_image_count ? orig_image_count() : 0;
     return (g_self_index >= 0 && n > 0) ? n - 1 : n;
 }
 static const char *fake_image_name(uint32_t idx)
 {
     if (g_self_index >= 0 && (int)idx >= g_self_index) idx++;
-    return orig_image_name(idx);
+    return orig_image_name ? orig_image_name(idx) : NULL;
 }
 static const struct mach_header *fake_image_header(uint32_t idx)
 {
     if (g_self_index >= 0 && (int)idx >= g_self_index) idx++;
-    return orig_image_header(idx);
+    return orig_image_header ? orig_image_header(idx) : NULL;
 }
 #endif
 
@@ -255,8 +255,9 @@ static void acefix_presentVC(id self, SEL _cmd, UIViewController *vc,
         return;
     }
 #endif
-    ((void (*)(id, SEL, UIViewController *, BOOL, id))g_orig_presentVC)(
-        self, _cmd, vc, animated, completion);
+    if (g_orig_presentVC)
+        ((void (*)(id, SEL, UIViewController *, BOOL, id))g_orig_presentVC)(
+            self, _cmd, vc, animated, completion);
 }
 
 #if ACEFIX_FAKE_ATTEST
@@ -277,9 +278,47 @@ static NSURL *acefix_receipt_url(id self, SEL _cmd)
 
 static BOOL acefix_is_captured(id self, SEL _cmd) { return NO; }
 
+// ---------------------------------------------------------------- helpers
+static bool tersafe_loaded(void)
+{
+    uint32_t n = _dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        const char *p = _dyld_get_image_name(i);
+        if (p && strstr(p, kAceImage)) return true;
+    }
+    return false;
+}
+
+static void install_objc_only(void)
+{
+#if ACEFIX_FAKE_ATTEST
+    Class att = NSClassFromString(@"DCAppAttestService");
+    if (att) {
+        swz(object_getClass((id)att), @selector(isSupported), (IMP)acefix_attest_supported, NULL);
+        swz(object_getClass((id)att), @selector(sharedService), (IMP)acefix_attest_shared, NULL);
+    }
+#endif
+#if ACEFIX_FAKE_RECEIPT
+    swz([NSBundle class], @selector(appStoreReceiptURL), (IMP)acefix_receipt_url, NULL);
+#endif
+    swz([UIScreen class], @selector(isCaptured), (IMP)acefix_is_captured, NULL);
+    swz([UIViewController class], @selector(presentViewController:animated:completion:),
+        (IMP)acefix_presentVC, &g_orig_presentVC);
+}
+
 // ---------------------------------------------------------------- install
 static void install_hooks(void)
 {
+    static int once_ok = 0;
+    if (once_ok) return;
+
+    if (!tersafe_loaded()) {
+        NSLog(@"[acefix] tersafe not ready, skip rebind");
+        g_ace_hooks_armed = 1;   // constructor path reached
+        install_objc_only();
+        return;
+    }
+
     acp_hook hooks[] = {
         { "stat",           (void *)fake_stat,        (void **)&orig_stat },
         { "lstat",          (void *)fake_lstat,       (void **)&orig_lstat },
@@ -297,9 +336,9 @@ static void install_hooks(void)
         { "sysctlbyname",   (void *)fake_sysctlbyname,(void **)&orig_sysctlbyname },
         { "dlopen",         (void *)fake_dlopen,      (void **)&orig_dlopen },
 #if ACEFIX_HIDE_IMAGES
-        { "_dyld_image_count",     (void *)fake_image_count,  (void **)&orig_image_count },
-        { "_dyld_get_image_name",  (void *)fake_image_name,   (void **)&orig_image_name },
-        { "_dyld_get_image_header",(void *)fake_image_header, (void **)&orig_image_header },
+        { "_dyld_image_count",      (void *)fake_image_count,  (void **)&orig_image_count },
+        { "_dyld_get_image_name",   (void *)fake_image_name,   (void **)&orig_image_name },
+        { "_dyld_get_image_header", (void *)fake_image_header, (void **)&orig_image_header },
 #endif
     };
 
@@ -311,36 +350,29 @@ static void install_hooks(void)
     NSLog(@"[acefix] rebind tersafe imports: %d (0 = not loaded yet)", hit);
 
 #if ACEFIX_HIDE_IMAGES
-    if (hit >= 0) locate_self();
+    if (hit > 0) locate_self();
 #endif
 
-#if ACEFIX_FAKE_ATTEST
-    Class att = NSClassFromString(@"DCAppAttestService");
-    if (att) {
-        swz(object_getClass((id)att), @selector(isSupported), (IMP)acefix_attest_supported, NULL);
-        swz(object_getClass((id)att), @selector(sharedService), (IMP)acefix_attest_shared, NULL);
-    }
-#endif
-#if ACEFIX_FAKE_RECEIPT
-    if (hit >= 0)
-        swz([NSBundle class], @selector(appStoreReceiptURL), (IMP)acefix_receipt_url, NULL);
-#endif
-    swz([UIScreen class], @selector(isCaptured), (IMP)acefix_is_captured, NULL);
-    swz([UIViewController class], @selector(presentViewController:animated:completion:),
-        (IMP)acefix_presentVC, &g_orig_presentVC);
+    install_objc_only();
+
+    if (hit > 0)
+        once_ok = 1;
 }
 
 __attribute__((constructor(101)))
 static void acefix_init(void)
 {
     @autoreleasepool {
-        install_hooks();
-        if (!orig_stat) {
-            orig_stat  = (void *)dlsym(RTLD_DEFAULT, "stat");
-            orig_lstat = (void *)dlsym(RTLD_DEFAULT, "lstat");
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2ull * NSEC_PER_SEC),
-                       dispatch_get_main_queue(), ^{ install_hooks(); });
-        NSLog(@"[acefix] armed");
+        // do NOT rebind here — previous crash was acp_rebind_image during dyld init
+        NSLog(@"[acefix] armed (delayed 3s)");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            install_hooks();
+            // one more try if tersafe loaded later
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3ull * NSEC_PER_SEC),
+                           dispatch_get_main_queue(), ^{
+                install_hooks();
+            });
+        });
     }
 }
