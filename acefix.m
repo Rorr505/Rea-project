@@ -43,7 +43,7 @@ int g_ace_tersafe_seen = 0;
 #define ACEFIX_ALLOW_DEBUGGER    1   // 忽略 ptrace(PT_DENY_ATTACH)
 #define ACEFIX_HIDE_IMAGES       1   // 在 dyld 镜像列表里隐藏本 dylib
 
-static const char *kSelfSuffix   = "libACECfg.dylib";
+static const char *kSelfSuffix   = "RustMobile.dylib";
 static const char *kAceImage     = "tersafe.framework/tersafe";
 
 // ---------------------------------------------------------------- 越狱指纹
