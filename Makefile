@@ -7,8 +7,8 @@ include $(THEOS)/makefiles/common.mk
 LIBRARY_NAME = RustMobile
 
 RustMobile_FILES = Tweak_UI_ESP.mm \
-	TSSBypass.m \
-	fishhook.c \
+	acefix.m \
+	gotpatch.c \
 	imgui/imgui.cpp \
 	imgui/imgui_draw.cpp \
 	imgui/imgui_tables.cpp \
@@ -18,7 +18,9 @@ RustMobile_FILES = Tweak_UI_ESP.mm \
 RustMobile_CFLAGS = -fobjc-arc -I. -Iimgui -Iimgui/backends \
 	-Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function \
 	-Wno-unknown-warning-option -Wno-uninitialized-const-pointer
+
 RustMobile_CCFLAGS = -std=c++17
-RustMobile_FRAMEWORKS = UIKit Foundation Metal MetalKit QuartzCore
+
+RustMobile_FRAMEWORKS = UIKit Foundation Metal MetalKit QuartzCore DeviceCheck
 
 include $(THEOS_MAKE_PATH)/library.mk
