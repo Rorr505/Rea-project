@@ -1,26 +1,41 @@
-name: Build RustMobile
+name: Build ESP_codev dylib
+
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
 jobs:
   build:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch ImGui
-        run: git clone --depth=1 --branch v1.91.9 https://github.com/ocornut/imgui.git imgui
-      - name: Install Theos
+
+      - name: Install tools
+        run: brew install ldid dpkg
+
+      - name: Install Theos + SDK
         run: |
-          brew install make ldid
-          echo "$(brew --prefix make)/libexec/gnubin" >> $GITHUB_PATH
-          git clone --recursive --depth=1 https://github.com/theos/theos.git "$HOME/theos"
-          rm -rf "$HOME/theos/sdks"
-          git clone --depth=1 https://github.com/theos/sdks.git "$HOME/theos/sdks"
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          git clone --recursive --depth=1 https://github.com/theos/theos.git $HOME/theos
+          git clone --depth=1 https://github.com/theos/sdks.git /tmp/sdks
+          cp -R /tmp/sdks/*.sdk $HOME/theos/sdks/
+          ls $HOME/theos/sdks
+
+      - name: Fetch Dear ImGui
+        run: |
+          git clone --depth=1 --branch v1.91.9 https://github.com/ocornut/imgui.git /tmp/imgui
+          mkdir -p imgui
+          cp /tmp/imgui/*.cpp /tmp/imgui/*.h imgui/
+          cp /tmp/imgui/backends/imgui_impl_metal.mm /tmp/imgui/backends/imgui_impl_metal.h imgui/
+          rm -f imgui/imgui_demo.cpp
+
       - name: Build
-        run: make FINALPACKAGE=1
-      - uses: actions/upload-artifact@v4
+        env:
+          THEOS: /Users/runner/theos
+        run: make clean all
+
+      - name: Upload dylib
+        uses: actions/upload-artifact@v4
         with:
-          name: RustMobile-dylib
-          path: .theos/obj/RustMobile.dylib
+          name: ESP_codev
+          path: .theos/obj/ESP_codev.dylib
