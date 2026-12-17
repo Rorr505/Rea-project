@@ -51,6 +51,9 @@
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_impl_metal.h"
+extern "C" int g_ace_rebind_hits;
+extern "C" int g_ace_hooks_armed;
+extern "C" int g_ace_tersafe_seen;
 
 // hide the overlay while the screen is being recorded / mirrored (screenshots still show it)
 static bool gHideOnCapture = true;
@@ -617,6 +620,14 @@ inline void PageSettings(float avail) {
             BeginPanel(Tr(P_STATUS), w);
 
 StatusLine(Tr(ST_OVERLAY), true);
+            StatusLine("ACE bypass", g_ace_hooks_armed != 0);
+StatusLine("tersafe",    g_ace_tersafe_seen != 0);
+
+{
+    char rb[24];
+    snprintf(rb, sizeof(rb), "%d", g_ace_rebind_hits);
+    InfoRow("GOT rebind", rb, g_ace_rebind_hits > 0 ? kOK : kStatus);
+}
 
 char buf[48];
 snprintf(buf, sizeof(buf), "%.0f x %.0f  @%.0fx", io.DisplaySize.x, io.DisplaySize.y, io.DisplayFramebufferScale.x);
