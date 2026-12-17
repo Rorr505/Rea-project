@@ -32,6 +32,9 @@
 #include <string.h>
 #include <stdio.h>
 #include "gotpatch.h"
+int g_ace_rebind_hits  = 0;
+int g_ace_hooks_armed  = 0;
+int g_ace_tersafe_seen = 0;
 
 // ---------------------------------------------------------------- 开关
 #define ACEFIX_FAKE_ATTEST       1   // 让 DCAppAttestService 表现为"本机不支持"
@@ -311,7 +314,11 @@ static void install_hooks(void)
 #endif
     };
     int hit = acp_rebind_image(kAceImage, hooks, sizeof(hooks) / sizeof(hooks[0]));
-    NSLog(@"[acefix] rebind tersafe imports: %d (0 = not loaded yet)", hit);
+g_ace_rebind_hits  = hit;
+if (hit > 0)
+    g_ace_tersafe_seen = 1;
+g_ace_hooks_armed  = 1;
+NSLog(@"[acefix] rebind tersafe imports: %d (0 = not loaded yet)", hit);
 
 #if ACEFIX_HIDE_IMAGES
     if (hit >= 0) locate_self();
