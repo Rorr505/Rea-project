@@ -1070,6 +1070,26 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
         uintptr_t all[64]; int na = EspFindLevels(world, level, all, 64);
         for (int i = 0; i < na && nLv < 64; i++) if (all[i] && all[i] != level) lv[nLv++] = all[i];
     }
+    if (me) {   // the pawn's own level / world (UObject::OuterPrivate = +0x20): the match may live in another world than the viewport's
+        uintptr_t lcls = Ptr(level + o.U_Class), wcls = world ? Ptr(world + o.U_Class) : 0;
+        uintptr_t meLv = Ptr(me + 0x20);
+        if (meLv && lcls && Ptr(meLv + o.U_Class) == lcls) {
+            uintptr_t meW = Ptr(meLv + 0x20);
+            if (meW && wcls && Ptr(meW + o.U_Class) == wcls && meW != world) {
+                static double wlog = 0;
+                if (now >= wlog) { wlog = now + 15.0; EspLog("SCAN: pawn lives in world 0x%lx, viewport world is 0x%lx -> scanning the pawn's world", (unsigned long)meW, (unsigned long)world); }
+                uintptr_t pl = Ptr(meW + o.World_Level);
+                if (pl && Ptr(pl + o.U_Class) == lcls) {
+                    uintptr_t all2[64]; int n2 = EspFindLevels(meW, pl, all2, 64);
+                    bool hasPl = false;
+                    for (int i = 0; i < n2 && nLv < 64; i++) { bool dup = false; for (int k = 0; k < nLv; k++) if (lv[k] == all2[i]) dup = true; if (!dup) lv[nLv++] = all2[i]; if (all2[i] == pl) hasPl = true; }
+                    if (!hasPl && nLv < 64) lv[nLv++] = pl;
+                }
+            }
+            bool dup = false; for (int k = 0; k < nLv; k++) if (lv[k] == meLv) dup = true;
+            if (!dup && nLv < 64) lv[nLv++] = meLv;
+        }
+    }
     bool findTried = false;
     for (int li = 0; li < nLv; li++) {
     uintptr_t L = lv[li];
@@ -1145,15 +1165,38 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
         if (c.n == 0 && now >= dumpAt && EspNames::Init()) {
             dumpAt = now + 30.0;
             EspLog("SCAN: %d levels, %d actors read, 0 characters - pawn-like classes:", nLv, d.scanned);
+            if (me) {                                                   // does my own pawn pass the character check? (if not, the check is wrong for this game)
+                char mn[64] = "?"; uintptr_t mc = Ptr(me + o.U_Class);
+                if (mc) EspNames::Resolve(Get<int32_t>(mc + o.U_Name, -1), mn, sizeof(mn));
+                EspLog("  ME: %s - %s", mn, EspWhyNot(me));
+            }
+            for (int pass = 0; pass < 2; pass++) {                      // pass 0 = top classes by count, pass 1 = pawn-like names / capsule classes
+                if (pass == 0) {
+                    static bool used[2048];
+                    memset(used, 0, sizeof(used));
+                    for (int k = 0; k < 8; k++) {
+                        int best = -1;
+                        for (int i = 0; i < 2048; i++) if (!used[i] && slots[i].cls && slots[i].cnt > 0 && (best < 0 || slots[i].cnt > slots[best].cnt)) best = i;
+                        if (best < 0) break;
+                        used[best] = true;
+                        char cn[64];
+                        if (EspNames::Resolve(Get<int32_t>(slots[best].cls + o.U_Name, -1), cn, sizeof(cn))) EspLog("  top: %s x%d", cn, slots[best].cnt);
+                    }
+                    continue;
+                }
             int shown = 0;
             for (int i = 0; i < 2048 && shown < 14; i++) {
                 EspClsSlot& sl = slots[i];
                 if (!sl.cls || sl.cnt <= 0 || !sl.rep) continue;
                 char cn[64];
                 if (!EspNames::Resolve(Get<int32_t>(sl.cls + o.U_Name, -1), cn, sizeof(cn))) continue;
-                if (!(strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Bot") || strstr(cn, "Monster") || strstr(cn, "Role") || strstr(cn, "Hero") || strstr(cn, "Mob") || strstr(cn, "Enemy"))) continue;
+                uintptr_t capp = Ptr(sl.rep + o.Char_Capsule);
+                float caph = capp ? Get<float>(capp + o.Cap_HalfHeight, 0.f) : 0.f;
+                bool capsuleCls = capp && caph > 10.f && caph < 400.f && Ptr(sl.rep + o.A_RootComp);
+                if (!capsuleCls && !(strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Bot") || strstr(cn, "Monster") || strstr(cn, "Role") || strstr(cn, "Hero") || strstr(cn, "Mob") || strstr(cn, "Enemy"))) continue;
                 EspLog("  %s x%d - %s", cn, sl.cnt, EspWhyNot(sl.rep));
                 shown++;
+            }
             }
         }
     }
