@@ -1,60 +1,25 @@
-name: Build ESP_codev + ACE dylib
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [ main, master ]
-
-jobs:
-  build:
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install tools
-        run: brew install ldid dpkg
-
-      - name: Install Theos + SDK
-        run: |
-          git clone --recursive --depth=1 https://github.com/theos/theos.git $HOME/theos
-          git clone --depth=1 https://github.com/theos/sdks.git /tmp/sdks
-          cp -R /tmp/sdks/*.sdk $HOME/theos/sdks/
-          ls $HOME/theos/sdks
-
-      - name: Fetch Dear ImGui
-        run: |
-          git clone --depth=1 --branch v1.91.9 https://github.com/ocornut/imgui.git /tmp/imgui
-          mkdir -p imgui
-          cp /tmp/imgui/*.cpp /tmp/imgui/*.h imgui/
-          cp /tmp/imgui/backends/imgui_impl_metal.mm /tmp/imgui/backends/imgui_impl_metal.h imgui/
-          rm -f imgui/imgui_demo.cpp
-
       - name: Build Dobby (static, iOS arm64) + headers
         run: |
           git clone --depth=1 https://github.com/jmpews/Dobby.git /tmp/Dobby
-          cmake -S /tmp/Dobby -B /tmp/Dobby/build -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-            -DDOBBY_GENERATE_SHARED=OFF
+          cmake -S /tmp/Dobby -B /tmp/Dobby/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DDOBBY_GENERATE_SHARED=OFF \
+            -DDOBBY_DEBUG=OFF
           cmake --build /tmp/Dobby/build --config Release -j4
           mkdir -p dobby/include
-          cp "$(find /tmp/Dobby/build -name libdobby.a | head -n1)" dobby/libdobby.a
+          LIB="$(find /tmp/Dobby/build -name 'libdobby.a' -o -name 'dobby.a' | head -n1)"
+          if [ -z "$LIB" ]; then
+            echo "Dobby static lib not found"; find /tmp/Dobby/build -type f | head -50; exit 1
+          fi
+          cp "$LIB" dobby/libdobby.a
           if [ -f /tmp/Dobby/include/dobby.h ]; then
             cp /tmp/Dobby/include/dobby.h dobby/include/
-          elif [ -f /tmp/Dobby/dobby.h ]; then
-            cp /tmp/Dobby/dobby.h dobby/include/
           else
             find /tmp/Dobby -name 'dobby.h' -exec cp {} dobby/include/ \;
           fi
           lipo -info dobby/libdobby.a
           ls -la dobby dobby/include
-
-      - name: Build
-        env:
-          THEOS: /Users/runner/theos
-        run: make clean all
-
-      - name: Upload dylib
-        uses: actions/upload-artifact@v4
-        with:
-          name: ESP_codev_ACE
-          path: .theos/obj/ESP_codev.dylib
