@@ -966,7 +966,7 @@ inline void EspWeaponName(uintptr_t a, char* out, size_t cap) {
 }
 
 // class ที่เคยตรวจแล้ว (ตรวจแค่ครั้งเดียวต่อ class)  - ไม่ใช่ตัวละคร = ตรวจซ้ำทุก 3 วิ (เผื่อ spawn ยังไม่เสร็จ)
-struct EspClsSlot { uintptr_t cls = 0; bool isChar = false; double recheck = 0; int tests = 0; bool logged = false; };
+struct EspClsSlot { uintptr_t cls = 0; bool isChar = false; double recheck = 0; int tests = 0; bool logged = false; int cnt = 0; uintptr_t rep = 0; };
 
 // why a pawn-like actor is rejected (for the debug log)
 inline const char* EspWhyNot(uintptr_t a) {
@@ -1063,11 +1063,12 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
     EspCrumb::Set("scan: read ULevel::Actors");
     static std::vector<uintptr_t> buf;
     static EspClsSlot slots[2048];
-    uintptr_t lv[16]; int nLv = 0;
+    for (int i = 0; i < 2048; i++) { slots[i].cnt = 0; }
+    uintptr_t lv[64]; int nLv = 0;
     lv[nLv++] = level;
     {   // other loaded levels (the match map is often a streaming level, PersistentLevel stays empty)
-        uintptr_t all[16]; int na = EspFindLevels(world, level, all, 16);
-        for (int i = 0; i < na && nLv < 16; i++) if (all[i] && all[i] != level) lv[nLv++] = all[i];
+        uintptr_t all[64]; int na = EspFindLevels(world, level, all, 64);
+        for (int i = 0; i < na && nLv < 64; i++) if (all[i] && all[i] != level) lv[nLv++] = all[i];
     }
     bool findTried = false;
     for (int li = 0; li < nLv; li++) {
@@ -1089,7 +1090,7 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
         if (count > kEspMaxActors) count = kEspMaxActors;
         if ((int)buf.size() < count) buf.resize(count);
         if (Rd(data, buf.data(), (size_t)count * sizeof(uintptr_t))) {
-            d.scanned = count;
+            d.scanned += count;
             EspCrumb::Set("scan: filter actors by class");
             for (int i = 0; i < count && c.n < EspPlayerCache::MAX; i++) {
                 uintptr_t a = buf[i];
@@ -1103,13 +1104,14 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
                     if (sl->cls) { sl = &slots[(cls >> 4) & 2047]; *sl = EspClsSlot(); }      // เต็ม: เขียนทับช่องแรก
                     sl->cls = cls; sl->recheck = 0;
                 }
+                sl->cnt++; sl->rep = a;
                 if (!sl->isChar) {
                     if (now >= sl->recheck) { sl->recheck = now + 3.0; sl->tests = 0; }      // every 3 s test up to 4 different instances of the class
                     if (sl->tests < 4) {
                         sl->tests++;
                         EspCrumb::Set("scan: check class", i, a);
                         if (EspLooksLikeCharacter(a)) sl->isChar = true;
-                        else if (!sl->logged && sl->tests == 4) {                           // log once why a pawn/character-looking class is refused
+                        else if (!sl->logged) {                           // log once why a pawn/character-looking class is refused
                             char cn[64];
                             if (EspNames::Init() && EspNames::Resolve(Get<int32_t>(cls + o.U_Name, -1), cn, sizeof(cn)) &&
                                 (strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Player") || strstr(cn, "Bot"))) {
@@ -1138,6 +1140,23 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
     }
     }   // for each level
     if (findTried) g_actFindAt = now + 3.0;
+    {   // nothing found: every 30 s list the pawn-like classes that exist (name x count - why refused)
+        static double dumpAt = 0;
+        if (c.n == 0 && now >= dumpAt && EspNames::Init()) {
+            dumpAt = now + 30.0;
+            EspLog("SCAN: %d levels, %d actors read, 0 characters - pawn-like classes:", nLv, d.scanned);
+            int shown = 0;
+            for (int i = 0; i < 2048 && shown < 14; i++) {
+                EspClsSlot& sl = slots[i];
+                if (!sl.cls || sl.cnt <= 0 || !sl.rep) continue;
+                char cn[64];
+                if (!EspNames::Resolve(Get<int32_t>(sl.cls + o.U_Name, -1), cn, sizeof(cn))) continue;
+                if (!(strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Bot") || strstr(cn, "Monster") || strstr(cn, "Role") || strstr(cn, "Hero") || strstr(cn, "Mob") || strstr(cn, "Enemy"))) continue;
+                EspLog("  %s x%d - %s", cn, sl.cnt, EspWhyNot(sl.rep));
+                shown++;
+            }
+        }
+    }
     d.cached = c.n;
     d.namesOk = EspNames::g_ok;
     { int ready = 0; for (int i = 0; i < c.n; i++) if (c.bm[i] && c.nArr[i] > 0) ready++; d.bmReady = ready; }
