@@ -966,8 +966,25 @@ inline void EspWeaponName(uintptr_t a, char* out, size_t cap) {
 }
 
 // class ที่เคยตรวจแล้ว (ตรวจแค่ครั้งเดียวต่อ class)  - ไม่ใช่ตัวละคร = ตรวจซ้ำทุก 3 วิ (เผื่อ spawn ยังไม่เสร็จ)
-struct EspClsSlot { uintptr_t cls = 0; bool isChar = false; double recheck = 0; };
+struct EspClsSlot { uintptr_t cls = 0; bool isChar = false; double recheck = 0; int tests = 0; bool logged = false; };
 
+// why a pawn-like actor is rejected (for the debug log)
+inline const char* EspWhyNot(uintptr_t a) {
+    using namespace EspMem; GameData::Off& o = GameData::O();
+    if (!Ptr(a + o.A_RootComp)) return "no RootComponent";
+    uintptr_t cap = Ptr(a + o.Char_Capsule);
+    if (!cap) return "no CapsuleComponent";
+    float hh = Get<float>(cap + o.Cap_HalfHeight, 0.f);
+    if (!(hh > 10.f && hh < 400.f)) return "capsule half height out of range";
+    if (Get<uint8_t>(a + o.SG_CampRelation, 255) > 4) return "camp relation > 4";
+    uintptr_t asc = Ptr(a + o.SG_ASC);
+    if (!asc) return "no ability system (SG_ASC)";
+    uintptr_t attr = Ptr(asc + o.ASC_AttrBasic);
+    if (!attr) return "no attribute set";
+    float mh = Get<float>(attr + o.AB_MaxHealth + o.Attr_Current, -1.f);
+    if (!(mh > 0.f && mh < 1.0e6f)) return "max health out of range";
+    return "ok";
+}
 inline bool EspLooksLikeCharacter(uintptr_t a) {
     using namespace EspMem; GameData::Off& o = GameData::O();
     if (!Ptr(a + o.A_RootComp)) return false;
@@ -1086,10 +1103,21 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
                     if (sl->cls) { sl = &slots[(cls >> 4) & 2047]; *sl = EspClsSlot(); }      // เต็ม: เขียนทับช่องแรก
                     sl->cls = cls; sl->recheck = 0;
                 }
-                if (!sl->isChar && now >= sl->recheck) {
-                    EspCrumb::Set("scan: check class", i, a);
-                    sl->isChar = EspLooksLikeCharacter(a);
-                    sl->recheck = now + 3.0;
+                if (!sl->isChar) {
+                    if (now >= sl->recheck) { sl->recheck = now + 3.0; sl->tests = 0; }      // every 3 s test up to 4 different instances of the class
+                    if (sl->tests < 4) {
+                        sl->tests++;
+                        EspCrumb::Set("scan: check class", i, a);
+                        if (EspLooksLikeCharacter(a)) sl->isChar = true;
+                        else if (!sl->logged && sl->tests == 4) {                           // log once why a pawn/character-looking class is refused
+                            char cn[64];
+                            if (EspNames::Init() && EspNames::Resolve(Get<int32_t>(cls + o.U_Name, -1), cn, sizeof(cn)) &&
+                                (strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Player") || strstr(cn, "Bot"))) {
+                                sl->logged = true;
+                                EspLog("CLASS: %s rejected - %s", cn, EspWhyNot(a));
+                            }
+                        }
+                    }
                 }
                 if (!sl->isChar) { d.sSkipClass++; continue; }
                 if (Get<uint8_t>(a + o.SG_CampRelation, 0) == o.Rel_Self) continue;
