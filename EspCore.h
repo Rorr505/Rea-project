@@ -994,11 +994,13 @@ inline bool EspLooksLikeCharacter(uintptr_t a) {
     if (!(hh > 10.f && hh < 400.f)) return false;
     if (Get<uint8_t>(a + o.SG_CampRelation, 255) > 4) return false;
     uintptr_t asc = Ptr(a + o.SG_ASC);
-    if (!asc) return false;
-    uintptr_t attr = Ptr(asc + o.ASC_AttrBasic);
-    if (!attr) return false;
-    float mh = Get<float>(attr + o.AB_MaxHealth + o.Attr_Current, -1.f);
-    return mh > 0.f && mh < 1.0e6f;
+    uintptr_t attr = asc ? Ptr(asc + o.ASC_AttrBasic) : 0;
+    if (attr) {
+        float mh = Get<float>(attr + o.AB_MaxHealth + o.Attr_Current, -1.f);
+        if (mh > 0.f && mh < 1.0e6f) return true;
+    }
+    // other players: the game may not replicate their ability system / attributes to us -> a capsule + skeletal mesh + player state is enough
+    return Ptr(a + o.Char_Mesh) != 0 && Ptr(a + o.Pawn_PlayerState) != 0;
 }
 
 // ---- auto-discovery: ULevel::Actors offset + list of loaded levels (offsets differ between builds) ----
@@ -1189,11 +1191,12 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
                 EspClsSlot& sl = slots[i];
                 if (!sl.cls || sl.cnt <= 0 || !sl.rep) continue;
                 char cn[64];
-                if (!EspNames::Resolve(Get<int32_t>(sl.cls + o.U_Name, -1), cn, sizeof(cn))) continue;
+                bool named = EspNames::Resolve(Get<int32_t>(sl.cls + o.U_Name, -1), cn, sizeof(cn));
+                if (!named) snprintf(cn, sizeof(cn), "?name#%d", (int)Get<int32_t>(sl.cls + o.U_Name, -1));
                 uintptr_t capp = Ptr(sl.rep + o.Char_Capsule);
                 float caph = capp ? Get<float>(capp + o.Cap_HalfHeight, 0.f) : 0.f;
                 bool capsuleCls = capp && caph > 10.f && caph < 400.f && Ptr(sl.rep + o.A_RootComp);
-                if (!capsuleCls && !(strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Bot") || strstr(cn, "Monster") || strstr(cn, "Role") || strstr(cn, "Hero") || strstr(cn, "Mob") || strstr(cn, "Enemy"))) continue;
+                if (!capsuleCls && !(named && (strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Bot") || strstr(cn, "Monster") || strstr(cn, "Role") || strstr(cn, "Hero") || strstr(cn, "Mob") || strstr(cn, "Enemy")))) continue;
                 EspLog("  %s x%d - %s", cn, sl.cnt, EspWhyNot(sl.rep));
                 shown++;
             }
@@ -1862,7 +1865,8 @@ inline bool EspFetch(EspFrame& f) {
         uintptr_t attr = Ptr(Ptr(p + o.SG_ASC) + o.ASC_AttrBasic);
         float hp = attr ? Get<float>(attr + o.AB_Health + o.Attr_Current, -1.f) : -1.f;
         float mhp = attr ? Get<float>(attr + o.AB_MaxHealth + o.Attr_Current, -1.f) : -1.f;
-        if (!(hp > 0.f)) { d.fDead++; continue; }                  // ตาย / อ่านไม่ได้
+        if (!attr || hp < 0.f) { hp = 100.f; mhp = 100.f; }       // enemy attributes not replicated to us -> unknown health, treat as alive
+        if (!(hp > 0.f)) { d.fDead++; continue; }                  // ตาย
         if (!(mhp >= 1.f) || mhp < hp) mhp = hp > 100.f ? hp : 100.f;
 
         EspCrumb::Set("player: read position", i, p);
