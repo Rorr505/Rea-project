@@ -984,7 +984,59 @@ inline bool EspLooksLikeCharacter(uintptr_t a) {
     return mh > 0.f && mh < 1.0e6f;
 }
 
-inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level) {
+// ---- auto-discovery: ULevel::Actors offset + list of loaded levels (offsets differ between builds) ----
+inline uintptr_t g_actOff = 0;          // ULevel::Actors found at run time (0 = use GameData offset)
+inline double    g_actFindAt = 0;       // rate limit for the discovery scan
+inline uintptr_t g_lvOff = 0;           // UWorld::Levels offset found at run time
+
+inline bool EspArrOk(uintptr_t data, int num, int mx) {
+    return data > 0x100000000ULL && (data & 7) == 0 && num > 0 && num <= mx && mx <= 2000000;
+}
+// does the TArray at 'arr' look like TArray<AActor*> that contains my pawn or my controller?
+inline bool EspArrHas(uintptr_t arr, uintptr_t me, uintptr_t pc) {
+    using namespace EspMem;
+    uintptr_t data = Ptr(arr); int num = Get<int>(arr + 8, -1), mx = Get<int>(arr + 12, -1);
+    if (!EspArrOk(data, num, mx)) return false;
+    int n = num < 8192 ? num : 8192;
+    static std::vector<uintptr_t> tmp;
+    if ((int)tmp.size() < n) tmp.resize(n);
+    if (!Rd(data, tmp.data(), (size_t)n * sizeof(uintptr_t))) return false;
+    for (int i = 0; i < n; i++) if (tmp[i] && ((me && tmp[i] == me) || (pc && tmp[i] == pc))) return true;
+    return false;
+}
+inline bool EspFindActorsOff(uintptr_t level, uintptr_t me, uintptr_t pc, uintptr_t& off) {
+    for (uintptr_t k = 0x28; k < 0x300; k += 8) if (EspArrHas(level + k, me, pc)) { off = k; return true; }
+    return false;
+}
+// UWorld::Levels = TArray<ULevel*> : every element has the same class as PersistentLevel and the array contains it
+inline int EspFindLevels(uintptr_t world, uintptr_t level, uintptr_t* out, int maxOut) {
+    using namespace EspMem; GameData::Off& o = GameData::O();
+    uintptr_t cls = Ptr(level + o.U_Class);
+    if (!world || !cls) return 0;
+    auto tryAt = [&](uintptr_t k) -> int {
+        uintptr_t data = Ptr(world + k); int num = Get<int>(world + k + 8, -1), mx = Get<int>(world + k + 12, -1);
+        if (!EspArrOk(data, num, mx) || num > 64) return 0;
+        uintptr_t p[64];
+        if (!Rd(data, p, (size_t)num * sizeof(uintptr_t))) return 0;
+        bool has = false;
+        for (int i = 0; i < num; i++) {
+            if (!p[i] || Ptr(p[i] + o.U_Class) != cls) return 0;
+            if (p[i] == level) has = true;
+        }
+        if (!has) return 0;
+        int n = num < maxOut ? num : maxOut;
+        for (int i = 0; i < n; i++) out[i] = p[i];
+        return n;
+    };
+    if (g_lvOff) { int n = tryAt(g_lvOff); if (n) return n; g_lvOff = 0; }
+    for (uintptr_t k = 0x30; k < 0x400; k += 8) {
+        int n = tryAt(k);
+        if (n) { g_lvOff = k; EspLog("SCAN: UWorld::Levels found at +0x%lx (%d levels)", (unsigned long)k, n); return n; }
+    }
+    return 0;
+}
+
+inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uintptr_t world = 0) {
     using namespace EspMem; GameData::Off& o = GameData::O();
     EspDbg& d = D();
     double t0 = EspNowMs(), now = ImGui::GetTime();
@@ -992,12 +1044,30 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level) {
     d.actors = 0; d.actorCount = -1;
 
     EspCrumb::Set("scan: read ULevel::Actors");
-    uintptr_t data = Ptr(level + o.Level_Actors);
-    int count = Get<int>(level + o.Level_Actors + 8, -1);
-    d.actors = data; d.actorCount = count;
-
     static std::vector<uintptr_t> buf;
     static EspClsSlot slots[2048];
+    uintptr_t lv[16]; int nLv = 0;
+    lv[nLv++] = level;
+    {   // other loaded levels (the match map is often a streaming level, PersistentLevel stays empty)
+        uintptr_t all[16]; int na = EspFindLevels(world, level, all, 16);
+        for (int i = 0; i < na && nLv < 16; i++) if (all[i] && all[i] != level) lv[nLv++] = all[i];
+    }
+    bool findTried = false;
+    for (int li = 0; li < nLv; li++) {
+    uintptr_t L = lv[li];
+    uintptr_t aoff = g_actOff ? g_actOff : o.Level_Actors;
+    uintptr_t data = Ptr(L + aoff);
+    int count = Get<int>(L + aoff + 8, -1);
+    if ((!data || count <= 0) && now >= g_actFindAt) {          // empty array: look for the real offset (the one holding my pawn / controller)
+        findTried = true;
+        uintptr_t off = 0;
+        if (EspFindActorsOff(L, me, d.pc, off) && off != aoff) {
+            EspLog("SCAN: ULevel::Actors found at +0x%lx (was +0x%lx) in level 0x%lx", (unsigned long)off, (unsigned long)aoff, (unsigned long)L);
+            g_actOff = off; o.Level_Actors = off; aoff = off;
+            data = Ptr(L + aoff); count = Get<int>(L + aoff + 8, -1);
+        }
+    }
+    if (li == 0 || count > d.actorCount) { d.actors = data; d.actorCount = count; }
     if (data && count > 0) {
         if (count > kEspMaxActors) count = kEspMaxActors;
         if ((int)buf.size() < count) buf.resize(count);
@@ -1038,6 +1108,8 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level) {
             }
         } else EspLog("WARN cannot read ULevel::Actors data at 0x%lx (count=%d)", (unsigned long)data, count);
     }
+    }   // for each level
+    if (findTried) g_actFindAt = now + 3.0;
     d.cached = c.n;
     d.namesOk = EspNames::g_ok;
     { int ready = 0; for (int i = 0; i < c.n; i++) if (c.bm[i] && c.nArr[i] > 0) ready++; d.bmReady = ready; }
@@ -1289,6 +1361,12 @@ namespace EspChams {
     inline uintptr_t g_me = 0, g_meCls = 0, g_spinMesh = 0;
     inline bool g_camOn = false, g_spinOn = false;
     inline float g_baseRot[3] = { 0, 0, 0 };
+    inline int     g_modeOff = -1;                      // offset of the camera view-mode byte on the pawn (found at run time)
+    inline uint8_t g_origMode = 0;                      // value of that byte before TPP was switched on (= first-person)
+    inline bool    g_calib = false;
+    inline double  g_calibAt = 0, g_restoreUntil = 0, g_restoreNext = 0;
+    enum { MODE_FROM = 0x300, MODE_SIZE = 0xF00 };
+    inline uint8_t g_modeSnap[MODE_SIZE];
 
     // หา UFunction จากชื่อ (เดิน Children ตาม SuperStruct ของ class ของ obj)
     inline uintptr_t FindFnIn(uintptr_t obj, const char* name, uintptr_t& cache, double& retry) {
@@ -1403,13 +1481,36 @@ namespace EspChams {
     inline void Local(uintptr_t me, double now) {
         EspCfg& e = E(); GameData::Off& o = GameData::O();
         uintptr_t cls = Ptr(me + o.U_Class);
-        if (me != g_me || cls != g_meCls) { g_me = me; g_meCls = cls; g_camOn = false; g_spinOn = false; g_camPush = 0; g_spinMesh = 0; }   // ตัวละครใหม่ (เกิดใหม่)
+        if (me != g_me || cls != g_meCls) { g_me = me; g_meCls = cls; g_camOn = false; g_spinOn = false; g_camPush = 0; g_spinMesh = 0; g_calib = false; g_restoreUntil = 0; }   // ตัวละครใหม่ (เกิดใหม่)
         if (e.wskin) WeaponSkin(me, now);
         if (!e.tpp && !e.spin) return;
         if (!InstallHook(me)) return;
-        if (e.tpp && now - g_camPush > 3.0) {                       // SwitchCameraViewMode(ETPPCamera = 1)  - ย้ำทุก 3 วิ เผื่อเกมสลับกลับ
-            uintptr_t fn = FindFnIn(me, "SwitchCameraViewMode", g_fnCam, g_fnCamRetry);
-            if (fn) { uint8_t m = 1; PushG(me, cls, me, fn, &m, 1); g_camPush = now; g_camOn = true; }
+        if (e.tpp) {
+            g_restoreUntil = 0;
+            // push SwitchCameraViewMode(1) once; afterwards only when the game switched back (mode byte known) or every 10 s (unknown)
+            bool need = !g_camOn;
+            if (g_camOn) {
+                if (g_modeOff >= 0) need = Get<uint8_t>(me + g_modeOff, 1) != 1 && now - g_camPush > 1.0;
+                else need = now - g_camPush > 10.0;
+            }
+            if (need) {
+                uintptr_t fn = FindFnIn(me, "SwitchCameraViewMode", g_fnCam, g_fnCamRetry);
+                if (fn) {
+                    if (!g_camOn && g_modeOff < 0 && !g_calib && Rd(me + MODE_FROM, g_modeSnap, MODE_SIZE)) { g_calib = true; g_calibAt = now; }
+                    uint8_t m = 1; PushG(me, cls, me, fn, &m, 1); g_camPush = now; g_camOn = true;
+                }
+            }
+            if (g_calib && now - g_calibAt > 0.6) {                 // which byte of the pawn changed to 1 ? = the view mode
+                g_calib = false;
+                static uint8_t nw[MODE_SIZE];
+                if (Rd(me + MODE_FROM, nw, MODE_SIZE)) {
+                    int cnt = 0, first = -1; uint8_t fo = 0;
+                    for (int i = 0; i < MODE_SIZE; i++)
+                        if (nw[i] == 1 && g_modeSnap[i] != 1 && g_modeSnap[i] <= 3) { if (cnt == 0) { first = i; fo = g_modeSnap[i]; } if (cnt < 6) EspLog("LOCAL: view-mode candidate +0x%x (was %d)", MODE_FROM + i, (int)g_modeSnap[i]); cnt++; }
+                    if (cnt == 1) { g_modeOff = MODE_FROM + first; g_origMode = fo; EspLog("LOCAL: camera view mode byte at pawn+0x%x, first-person value = %d", g_modeOff, (int)g_origMode); }
+                    else EspLog("LOCAL: view mode not pinned down (%d candidates) - restore uses 0", cnt);
+                }
+            }
         }
         if (e.spin) {                                               // หมุน ACharacter::Mesh (RelativeRotation.Yaw) ผ่าน K2_SetRelativeRotation
             uintptr_t mesh = Ptr(me + o.Char_Mesh);
@@ -1431,9 +1532,15 @@ namespace EspChams {
     inline void RestoreLocal() {
         EspCfg& e = E(); GameData::Off& o = GameData::O();
         bool alive = g_me && Ptr(g_me + o.U_Class) == g_meCls;
-        if (!e.tpp && g_camOn) {
-            if (alive && g_fnCam) { uint8_t m = 0; PushG(g_me, g_meCls, g_me, g_fnCam, &m, 1); }     // EFPPCamera = 0
-            g_camOn = false;
+        if (!e.tpp && g_camOn) {                                    // switch back to first person - repeated for 3 s so it sticks
+            double now = ImGui::GetTime();
+            if (g_restoreUntil == 0) { g_restoreUntil = now + 3.0; g_restoreNext = 0; }
+            if (alive && g_fnCam && now >= g_restoreNext) {
+                uint8_t m = g_modeOff >= 0 ? g_origMode : 0;
+                PushG(g_me, g_meCls, g_me, g_fnCam, &m, 1);
+                g_restoreNext = now + 0.4;
+            }
+            if (!alive || now >= g_restoreUntil) { g_camOn = false; g_restoreUntil = 0; }
         }
         if (!e.spin && g_spinOn) {
             if (alive && g_fnRot && g_spinMesh) SetRot(g_me, g_meCls, g_spinMesh, g_fnRot, g_baseRot[0], g_baseRot[1], g_baseRot[2], false);
@@ -1615,7 +1722,7 @@ inline bool EspFetch(EspFrame& f) {
     bool scannedNow = false;
     if (now >= cache.nextScan) {
         EspSelfTestRva();
-        EspScanActors(cache, me, level);
+        EspScanActors(cache, me, level, world);
         cache.nextScan = now + kEspRescanSec;
         scannedNow = true;
     }
