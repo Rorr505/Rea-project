@@ -985,6 +985,15 @@ inline const char* EspWhyNot(uintptr_t a) {
     if (!(mh > 0.f && mh < 1.0e6f)) return "max health out of range";
     return "ok";
 }
+inline bool EspIsSGCharClass(uintptr_t cls) {
+    using namespace EspMem; GameData::Off& o = GameData::O();
+    for (int depth = 0; cls && depth < 16; depth++) {
+        char cn[64];
+        if (EspNames::Init() && EspNames::Resolve(Get<int32_t>(cls + o.U_Name, -1), cn, sizeof(cn)) && strcmp(cn, "SGBaseCharacter") == 0) return true;
+        cls = Ptr(cls + 0x40);
+    }
+    return false;
+}
 inline bool EspLooksLikeCharacter(uintptr_t a) {
     using namespace EspMem; GameData::Off& o = GameData::O();
     if (!Ptr(a + o.A_RootComp)) return false;
@@ -1000,7 +1009,7 @@ inline bool EspLooksLikeCharacter(uintptr_t a) {
         if (mh > 0.f && mh < 1.0e6f) return true;
     }
     // other players: the game may not replicate their ability system / attributes to us -> a capsule + skeletal mesh + player state is enough
-    return Ptr(a + o.Char_Mesh) != 0 && Ptr(a + o.Pawn_PlayerState) != 0;
+    return Ptr(a + o.Char_Mesh) != 0 && Ptr(a + o.Pawn_PlayerState) != 0 && asc != 0 && EspIsSGCharClass(Ptr(a + o.U_Class));
 }
 
 // ---- auto-discovery: ULevel::Actors offset + list of loaded levels (offsets differ between builds) ----
@@ -1106,7 +1115,11 @@ namespace EspObj {
         if (!cp || !Rd(cp + (uintptr_t)off * 0x18, items, (size_t)n * 0x18)) { g_pos += n; return; }
         for (int i = 0; i < n; i++) {
             uintptr_t ob = *(uintptr_t*)(items + (size_t)i * 0x18);
-            if (ob && Ptr(ob + 0x10) == cls) g_cur.push_back(ob);
+            int32_t iflags = *(int32_t*)(items + (size_t)i * 0x18 + 8);                 // FUObjectItem::Flags
+            if (!ob || (iflags & 0x30000000)) continue;                                  // Unreachable (1<<28) | PendingKill (1<<29): destroyed player waiting for GC
+            if (Ptr(ob + 0x10) != cls) continue;
+            if (Get<uint32_t>(ob + 0x8, 0) & 0x30) continue;                             // RF_ClassDefaultObject | RF_ArchetypeObject (Default__BP_PlayerCharacter_C)
+            g_cur.push_back(ob);
         }
         g_pos += n;
     }
@@ -1249,6 +1262,7 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
                 uintptr_t cap = Ptr(pw + o.Char_Capsule);
                 float hh = cap ? Get<float>(cap + o.Cap_HalfHeight, 0.f) : 0.f;
                 if (!(hh > 10.f && hh < 400.f) || !Ptr(pw + o.A_RootComp)) continue;
+                if (!Ptr(pw + o.SG_ASC) || !EspIsSGCharClass(Ptr(pw + o.U_Class))) continue;   // only the game's own character class
                 int before = c.n; handle(pw, -1, true); if (c.n > before) nAdd++;
             }
         }
