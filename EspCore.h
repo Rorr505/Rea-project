@@ -1055,6 +1055,64 @@ inline int EspFindLevels(uintptr_t world, uintptr_t level, uintptr_t* out, int m
     return 0;
 }
 
+// ---- find every instance of the local pawn's class in GUObjectArray (does not depend on world / level / Actors layout) ----
+//   FChunkedFixedUObjectArray (UE4.26): Objects** +0, MaxElements +0x10, NumElements +0x14, MaxChunks +0x18, NumChunks +0x1C ; FUObjectItem = 0x18 bytes, 65536 items per chunk
+namespace EspObj {
+    using namespace EspMem;
+    inline uintptr_t g_arr = 0, g_cls = 0;
+    inline double    g_retry = 0, g_pause = 0;
+    inline long      g_pos = 0;
+    inline int       g_lastLogged = -1;
+    inline std::vector<uintptr_t> g_cur, g_list;
+    inline bool Init() {
+        if (g_arr) return true;
+        double now = ImGui::GetTime();
+        if (now < g_retry) return false;
+        g_retry = now + 5.0;
+        GameData::Off& o = GameData::O();
+        uintptr_t base = GameData::A(o.GObjects);
+        const uintptr_t adds[2] = { 0x0, 0x10 };                 // the dump may point at FUObjectArray or at its ObjObjects member
+        for (int t = 0; t < 2; t++) {
+            uintptr_t arr = base + adds[t];
+            uintptr_t objs = Ptr(arr);
+            int maxE = Get<int>(arr + 0x10, -1), num = Get<int>(arr + 0x14, -1), maxC = Get<int>(arr + 0x18, -1), numC = Get<int>(arr + 0x1C, -1);
+            if (objs && num > 1000 && num <= maxE && maxE < 8000000 && numC > 0 && numC <= maxC && (long)numC * 65536 >= num) {
+                g_arr = arr; EspLog("OBJ: GUObjectArray at base+0x%lx (%d objects)", (unsigned long)adds[t], num); return true;
+            }
+        }
+        EspLog("WARN OBJ: GUObjectArray layout not recognised");
+        return false;
+    }
+    // sweep a few thousand objects per call; g_list = instances of 'cls' from the last complete sweep
+    inline void Step(uintptr_t cls, int budget) {
+        if (!cls || !Init()) return;
+        double now = ImGui::GetTime();
+        if (cls != g_cls) { g_cls = cls; g_pos = 0; g_cur.clear(); g_list.clear(); g_lastLogged = -1; }
+        if (now < g_pause) return;
+        uintptr_t objs = Ptr(g_arr);
+        int num = Get<int>(g_arr + 0x14, 0);
+        if (!objs || num <= 0) return;
+        if (g_pos >= num) {
+            g_list.swap(g_cur); g_cur.clear(); g_pos = 0; g_pause = now + 2.0;
+            if ((int)g_list.size() != g_lastLogged) { g_lastLogged = (int)g_list.size(); EspLog("OBJ: sweep of %d objects done - %d instances of the player class", num, g_lastLogged); }
+            return;
+        }
+        static uint8_t items[2500 * 0x18];
+        int n = budget < 2500 ? budget : 2500;
+        long chunk = g_pos >> 16, off = g_pos & 0xFFFF;
+        if (off + n > 65536) n = (int)(65536 - off);
+        if (g_pos + n > num) n = (int)(num - g_pos);
+        uintptr_t cp = Ptr(objs + (uintptr_t)chunk * 8);
+        if (!cp || !Rd(cp + (uintptr_t)off * 0x18, items, (size_t)n * 0x18)) { g_pos += n; return; }
+        for (int i = 0; i < n; i++) {
+            uintptr_t ob = *(uintptr_t*)(items + (size_t)i * 0x18);
+            if (ob && Ptr(ob + 0x10) == cls) g_cur.push_back(ob);
+        }
+        g_pos += n;
+    }
+}
+inline int EspSlotIdx(uintptr_t cls) { return (int)(((uint64_t)cls * 0x9E3779B97F4A7C15ULL) >> 53) & 2047; }   // UClass pointers are page aligned: (cls >> 4) put them all in one bucket
+
 inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uintptr_t world = 0) {
     using namespace EspMem; GameData::Off& o = GameData::O();
     EspDbg& d = D();
@@ -1066,6 +1124,51 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
     static std::vector<uintptr_t> buf;
     static EspClsSlot slots[2048];
     for (int i = 0; i < 2048; i++) { slots[i].cnt = 0; }
+    auto handle = [&](uintptr_t a, int i, bool force) {
+        if (c.n >= EspPlayerCache::MAX) return;
+        if (!a) { d.sSkipNull++; return; }
+        if (a == me) return;
+        uintptr_t cls = Ptr(a + o.U_Class);
+        if (!cls) { d.sSkipNull++; return; }
+        EspClsSlot* sl = &slots[EspSlotIdx(cls)];
+        for (int k = 0; k < 8 && sl->cls && sl->cls != cls; k++) sl = &slots[(EspSlotIdx(cls) + 1 + k) & 2047];
+        if (sl->cls != cls) {
+            if (sl->cls) { sl = &slots[EspSlotIdx(cls)]; *sl = EspClsSlot(); }      // เต็ม: เขียนทับช่องแรก
+            sl->cls = cls; sl->recheck = 0;
+        }
+        sl->cnt++; sl->rep = a;
+        if (!sl->isChar) {
+            if (now >= sl->recheck) { sl->recheck = now + 3.0; sl->tests = 0; }      // every 3 s test up to 4 different instances of the class
+            if (sl->tests < 4) {
+                sl->tests++;
+                EspCrumb::Set("scan: check class", i, a);
+                if (EspLooksLikeCharacter(a)) sl->isChar = true;
+                else if (!sl->logged) {                           // log once why a pawn/character-looking class is refused
+                    char cn[64];
+                    if (EspNames::Init() && EspNames::Resolve(Get<int32_t>(cls + o.U_Name, -1), cn, sizeof(cn)) &&
+                        (strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Player") || strstr(cn, "Bot"))) {
+                        sl->logged = true;
+                        EspLog("CLASS: %s rejected - %s", cn, EspWhyNot(a));
+                    }
+                }
+            }
+        }
+        if (!sl->isChar && !force) { d.sSkipClass++; return; }
+        if (Get<uint8_t>(a + o.SG_CampRelation, 0) == o.Rel_Self) return;
+        int k = c.n++;
+        c.obj[k] = a; c.cls[k] = cls;
+        c.name[k][0] = 0;
+        uintptr_t ps = Ptr(a + o.Pawn_PlayerState);
+        if (ps) {
+            FStr(ps + o.CVPS_DisplayName, c.name[k], sizeof(c.name[k]));
+            if (!c.name[k][0]) FStr(ps + o.PS_NamePrivate, c.name[k], sizeof(c.name[k]));
+        }
+        if (!c.name[k][0]) strlcpy(c.name[k], ps ? "Player" : "Bot", sizeof(c.name[k]));
+        c.weapon[k][0] = 0; c.mesh[k] = 0; c.bm[k] = nullptr; c.nArr[k] = 0;
+        if (E().weapon)   EspWeaponName(a, c.weapon[k], sizeof(c.weapon[k]));
+        if (E().skeleton || E().aim.on) EspDiscoverBones(c, k, a, now);
+
+    };
     uintptr_t lv[64]; int nLv = 0;
     lv[nLv++] = level;
     {   // other loaded levels (the match map is often a streaming level, PersistentLevel stays empty)
@@ -1114,54 +1217,56 @@ inline void EspScanActors(EspPlayerCache& c, uintptr_t me, uintptr_t level, uint
         if (Rd(data, buf.data(), (size_t)count * sizeof(uintptr_t))) {
             d.scanned += count;
             EspCrumb::Set("scan: filter actors by class");
-            for (int i = 0; i < count && c.n < EspPlayerCache::MAX; i++) {
-                uintptr_t a = buf[i];
-                if (!a) { d.sSkipNull++; continue; }
-                if (a == me) continue;
-                uintptr_t cls = Ptr(a + o.U_Class);
-                if (!cls) { d.sSkipNull++; continue; }
-                EspClsSlot* sl = &slots[(cls >> 4) & 2047];
-                for (int k = 0; k < 8 && sl->cls && sl->cls != cls; k++) sl = &slots[(((cls >> 4) & 2047) + 1 + k) & 2047];
-                if (sl->cls != cls) {
-                    if (sl->cls) { sl = &slots[(cls >> 4) & 2047]; *sl = EspClsSlot(); }      // เต็ม: เขียนทับช่องแรก
-                    sl->cls = cls; sl->recheck = 0;
-                }
-                sl->cnt++; sl->rep = a;
-                if (!sl->isChar) {
-                    if (now >= sl->recheck) { sl->recheck = now + 3.0; sl->tests = 0; }      // every 3 s test up to 4 different instances of the class
-                    if (sl->tests < 4) {
-                        sl->tests++;
-                        EspCrumb::Set("scan: check class", i, a);
-                        if (EspLooksLikeCharacter(a)) sl->isChar = true;
-                        else if (!sl->logged) {                           // log once why a pawn/character-looking class is refused
-                            char cn[64];
-                            if (EspNames::Init() && EspNames::Resolve(Get<int32_t>(cls + o.U_Name, -1), cn, sizeof(cn)) &&
-                                (strstr(cn, "Char") || strstr(cn, "Pawn") || strstr(cn, "Player") || strstr(cn, "Bot"))) {
-                                sl->logged = true;
-                                EspLog("CLASS: %s rejected - %s", cn, EspWhyNot(a));
-                            }
-                        }
-                    }
-                }
-                if (!sl->isChar) { d.sSkipClass++; continue; }
-                if (Get<uint8_t>(a + o.SG_CampRelation, 0) == o.Rel_Self) continue;
-                int k = c.n++;
-                c.obj[k] = a; c.cls[k] = cls;
-                c.name[k][0] = 0;
-                uintptr_t ps = Ptr(a + o.Pawn_PlayerState);
-                if (ps) {
-                    FStr(ps + o.CVPS_DisplayName, c.name[k], sizeof(c.name[k]));
-                    if (!c.name[k][0]) FStr(ps + o.PS_NamePrivate, c.name[k], sizeof(c.name[k]));
-                }
-                if (!c.name[k][0]) strlcpy(c.name[k], ps ? "Player" : "Bot", sizeof(c.name[k]));
-                c.weapon[k][0] = 0; c.mesh[k] = 0; c.bm[k] = nullptr; c.nArr[k] = 0;
-                if (E().weapon)   EspWeaponName(a, c.weapon[k], sizeof(c.weapon[k]));
-                if (E().skeleton || E().aim.on) EspDiscoverBones(c, k, a, now);
-            }
+            for (int i = 0; i < count && c.n < EspPlayerCache::MAX; i++) handle(buf[i], i, false);
         } else EspLog("WARN cannot read ULevel::Actors data at 0x%lx (count=%d)", (unsigned long)data, count);
     }
     }   // for each level
+
+    {   // route 2: UWorld::GameState (+0x1C0) -> PlayerArray (+0x2E0) -> PlayerState::PawnPrivate (+0x328): players that the level's actor list does not show
+        uintptr_t ws[2] = { world, 0 };
+        if (me) { uintptr_t ml = Ptr(me + 0x20); uintptr_t mw = ml ? Ptr(ml + 0xB8) : 0; if (mw && mw != world) ws[1] = mw; }
+        int nPS = 0, nPawn = 0, nAdd = 0, nArr = 0;
+        for (int wi = 0; wi < 2; wi++) {
+            if (!ws[wi]) continue;
+            uintptr_t gs = Ptr(ws[wi] + 0x1C0);
+            if (!gs) continue;
+            uintptr_t pa = Ptr(gs + 0x2E0); int pn = Get<int>(gs + 0x2E8, -1);
+            if (pa < 0x100000000ULL || pn <= 0 || pn > 256) continue;
+            uintptr_t pss[256];
+            if (!Rd(pa, pss, (size_t)pn * sizeof(uintptr_t))) continue;
+            nArr += pn;
+            for (int i = 0; i < pn; i++) {
+                uintptr_t ps = pss[i];
+                if (!ps) continue;
+                nPS++;
+                uintptr_t pw = Ptr(ps + 0x328);
+                if (!pw) continue;
+                nPawn++;
+                if (pw == me) continue;
+                bool dup = false;
+                for (int k = 0; k < c.n; k++) if (c.obj[k] == pw) { dup = true; break; }
+                if (dup) continue;
+                uintptr_t cap = Ptr(pw + o.Char_Capsule);
+                float hh = cap ? Get<float>(cap + o.Cap_HalfHeight, 0.f) : 0.f;
+                if (!(hh > 10.f && hh < 400.f) || !Ptr(pw + o.A_RootComp)) continue;
+                int before = c.n; handle(pw, -1, true); if (c.n > before) nAdd++;
+            }
+        }
+        static double psLog = 0;
+        if (now >= psLog) { psLog = now + 20.0; EspLog("PLAYERS: PlayerArray %d (states %d), with pawn %d, added from it %d, cache %d", nArr, nPS, nPawn, nAdd, c.n); }
+    }
     if (findTried) g_actFindAt = now + 3.0;
+    if (me) {   // instances of my pawn's class found through GUObjectArray (other players, whatever world / level they sit in)
+        uintptr_t meCls = Ptr(me + o.U_Class);
+        for (size_t j = 0; j < EspObj::g_list.size() && c.n < EspPlayerCache::MAX; j++) {
+            uintptr_t a = EspObj::g_list[j];
+            if (!a || a == me || Ptr(a + o.U_Class) != meCls) continue;
+            bool dup = false;
+            for (int k = 0; k < c.n; k++) if (c.obj[k] == a) { dup = true; break; }
+            if (dup || !EspLooksLikeCharacter(a)) continue;
+            handle(a, -1, true);
+        }
+    }
     {   // nothing found: every 30 s list the pawn-like classes that exist (name x count - why refused)
         static double dumpAt = 0;
         if (c.n == 0 && now >= dumpAt && EspNames::Init()) {
@@ -1580,6 +1685,10 @@ namespace EspChams {
         if (!InstallHook(me)) return;
         if (e.tpp) {
             g_restoreUntil = 0;
+            if (!g_camOn) {                                         // SDK: ASGBaseCharacter::CurCameraStatus.CameraMode (+0x1248): 0 = FPP, 1 = TPP
+                uint8_t cur = Get<uint8_t>(me + 0x1248, 255);
+                if (cur <= 1) { g_modeOff = 0x1248; g_origMode = cur; }
+            }
             // push SwitchCameraViewMode(1) once; afterwards only when the game switched back (mode byte known) or every 10 s (unknown)
             bool need = !g_camOn;
             if (g_camOn) {
@@ -1810,6 +1919,7 @@ inline bool EspFetch(EspFrame& f) {
     uintptr_t me = Ptr(pc + o.PC_AckPawn);                     // ตัวละครของเรา (อาจเป็น 0 ตอนสังเกตการณ์ / ตาย)
     d.me = me;
 
+    if (me) EspObj::Step(Ptr(me + o.U_Class), 2000);
     static EspPlayerCache cache;
     double now = ImGui::GetTime();
     bool scannedNow = false;
